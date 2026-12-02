@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/mpv-sys", "crates/player-core", "apps/desktop"]
 
 [workspace.package]
-version = "0.71.2"
+version = "0.72.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["Dumitru Orlov"]
@@ -15,6 +15,11 @@ player-core = { path = "crates/player-core" }
 libloading = "0.9.1"
 thiserror = "2"
 log = "0.4"
+
+# Slint's window code with one change: EGL before GLX on Linux, so mpv can
+# decode video on the GPU without copying frames (patches/…/SMP-PATCH.md).
+[patch.crates-io]
+i-slint-backend-winit = { path = "patches/i-slint-backend-winit" }
 
 # Ripping a CD encodes FLAC while reading: unoptimized, the encoder
 # would be slower than the drive in debug builds and tests.

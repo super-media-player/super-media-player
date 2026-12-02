@@ -181,8 +181,9 @@ git -c advice.detachedHead=false clone -q --depth 1 --branch "$MPV_TAG" https://
 # Wayland off: mpv 0.42 needs wayland-client 1.23 and Ubuntu 24.04 has 1.22
 # (the packages take libwayland from the system, so a newer one can't be
 # built here). The player draws the video itself through libmpv's render
-# API, so mpv never opens a Wayland window; VA-API hardware decoding then
-# opens the GPU through DRM (/dev/dri) instead of the Wayland display.
+# API, so mpv never opens a Wayland window; for VA-API hardware decoding the
+# player hands mpv the GPU's render node (/dev/dri/renderD*, apps/desktop
+# video.rs), which mpv opens instead of the Wayland display.
 # cdda: audio CDs. Lazy binding: built against a newer libdrm than 22.04
 # has, libmpv names a few functions only its own DRM video output calls
 # (the player never uses it), so they must not be needed when it loads.

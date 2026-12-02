@@ -2017,8 +2017,6 @@ dependencies = [
 [[package]]
 name = "i-slint-backend-winit"
 version = "1.19.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d170c0918bd38f3afd3dcced2056f8741b8652867ab2554d58a47ad870eab09"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -3020,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "mpv-sys"
-version = "0.71.2"
+version = "0.72.0"
 dependencies = [
  "libloading 0.9.1",
 ]
@@ -3787,7 +3785,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "player-core"
-version = "0.71.2"
+version = "0.72.0"
 dependencies = [
  "log",
  "mpv-sys",
@@ -4785,7 +4783,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "super-media-player"
-version = "0.71.2"
+version = "0.72.0"
 dependencies = [
  "env_logger",
  "flacenc",

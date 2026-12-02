@@ -683,8 +683,11 @@ pub fn show_lyric_line(ui: &AppWindow, t: f64) {
 ///   without NVIDIA) are normal.
 /// - Joining a live stream (HLS/MPEG-TS) in the middle of a video GOP makes
 ///   the H.264 decoder complain until the next keyframe, a second or so.
+/// - On Wayland the player hands mpv the GPU's render node for VA-API
+///   (video.rs); mpv's drmprime-overlay, made for its own full-screen DRM
+///   output, then tries it as a screen and gives up. Not used here.
 fn is_noise(prefix: &str, text: &str) -> bool {
-    if text.contains("CUDA") || text.contains("libcuda") {
+    if text.contains("CUDA") || text.contains("libcuda") || prefix.ends_with("drmprime-overlay") {
         return true;
     }
     // Blu-ray subtitle (PGS) streams carry no size until their first
@@ -981,5 +984,14 @@ mod tests {
         ));
         assert!(is_noise("vd", "Cannot load libcuda.so.1"));
         assert!(!is_noise("ffmpeg/video", "h264: Invalid NAL unit size"));
+    }
+
+    #[test]
+    fn unused_drm_overlay_is_not_an_error() {
+        assert!(is_noise(
+            "libmpv_render/drmprime-overlay",
+            "Failed to retrieve DRM atomic context."
+        ));
+        assert!(!is_noise("libmpv_render/vaapi", "Failed to map frame"));
     }
 }

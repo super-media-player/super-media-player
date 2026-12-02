@@ -1,6 +1,8 @@
 //! OpenGL video rendering through mpv's render API.
 
 use std::ffi::{CStr, c_char, c_void};
+use std::fs::File;
+use std::path::Path;
 use std::sync::Arc;
 
 use mpv_sys::*;
@@ -32,6 +34,9 @@ pub struct RenderContext {
     ctx: *mut mpv_render_context,
     // Boxed twice so the pointer handed to mpv stays stable.
     _update: Box<UpdateFn>,
+    /// The GPU's DRM render node, open while mpv's VA-API decoder uses it.
+    /// Dropped after the render context is freed (see `Drop`).
+    _render_node: Option<File>,
 }
 
 unsafe extern "C" fn get_proc_address_trampoline(
@@ -50,11 +55,16 @@ unsafe extern "C" fn update_trampoline(ctx: *mut c_void) {
 impl RenderContext {
     /// Create the render context for the current OpenGL context.
     ///
+    /// `render_node` is the GPU's DRM render node (`/dev/dri/renderD128`).
+    /// mpv opens VA-API hardware decoding through it when it can't through
+    /// `display` (a libmpv built without Wayland support, on Wayland).
+    ///
     /// `on_update` is called from an mpv thread whenever a new frame should be
     /// drawn. It must not call into the player; it should only schedule a redraw.
     pub fn new_opengl(
         player: &Player,
         display: NativeDisplay,
+        render_node: Option<&Path>,
         get_proc_address: &dyn Fn(&CStr) -> *const c_void,
         on_update: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
@@ -87,6 +97,28 @@ impl RenderContext {
             }),
             NativeDisplay::None => {}
         }
+        let render_node = render_node.and_then(|path| {
+            File::options()
+                .read(true)
+                .write(true)
+                .open(path)
+                .inspect_err(|e| log::debug!("{}: {e}", path.display()))
+                .ok()
+        });
+        // mpv copies this struct; the file descriptor must stay open.
+        let mut drm = mpv_opengl_drm_params_v2 {
+            fd: -1,
+            crtc_id: -1,
+            connector_id: -1,
+            atomic_request_ptr: std::ptr::null_mut(),
+            render_fd: render_fd(render_node.as_ref()),
+        };
+        if render_node.is_some() {
+            params.push(mpv_render_param {
+                type_: MPV_RENDER_PARAM_DRM_DISPLAY_V2,
+                data: as_void(&mut drm),
+            });
+        }
         params.push(mpv_render_param {
             type_: MPV_RENDER_PARAM_INVALID,
             data: std::ptr::null_mut(),
@@ -116,6 +148,7 @@ impl RenderContext {
             inner,
             ctx,
             _update: update,
+            _render_node: render_node,
         })
     }
 
@@ -165,6 +198,17 @@ impl RenderContext {
     pub fn report_swap(&self) {
         unsafe { (self.inner.api.mpv_render_context_report_swap)(self.ctx) };
     }
+}
+
+#[cfg(unix)]
+fn render_fd(file: Option<&File>) -> i32 {
+    use std::os::fd::AsRawFd;
+    file.map_or(-1, |f| f.as_raw_fd())
+}
+
+#[cfg(not(unix))]
+fn render_fd(_: Option<&File>) -> i32 {
+    -1
 }
 
 impl Drop for RenderContext {

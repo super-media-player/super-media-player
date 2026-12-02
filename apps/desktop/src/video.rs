@@ -361,8 +361,27 @@ impl VideoRenderer {
             });
         };
         let display = native_display(ui);
-        log::info!("video output: OpenGL render API, display {display:?}");
-        match RenderContext::new_opengl(player, display, *get_proc_address, redraw) {
+        // On X11 mpv opens VA-API through the X display. On Wayland the
+        // packaged engine can't (it is built without Wayland), so it needs
+        // the GPU itself, or hardware decoding falls back to copying every
+        // frame through system memory (slow for 4K).
+        let render_node = match display {
+            NativeDisplay::Wayland(_) => egl_render_node(*get_proc_address),
+            _ => None,
+        };
+        log::info!(
+            "video output: OpenGL render API, display {display:?}, GPU {}",
+            render_node
+                .as_deref()
+                .map_or("from display".into(), |p| p.display().to_string())
+        );
+        match RenderContext::new_opengl(
+            player,
+            display,
+            render_node.as_deref(),
+            *get_proc_address,
+            redraw,
+        ) {
             Ok(ctx) => self.ctx = Some(ctx),
             Err(e) => log::error!("video output disabled: {e}"),
         }
@@ -417,6 +436,82 @@ impl VideoRenderer {
             let _ = slint::quit_event_loop();
         }
     }
+}
+
+/// The DRM render node (`/dev/dri/renderD128`) of the GPU the current EGL
+/// context draws on, so hardware decoding uses the same GPU on a PC with two.
+/// Falls back to the only render node there is. Call with an EGL context
+/// current (GLX hands out stubs for EGL names, unsafe to call).
+#[cfg(target_os = "linux")]
+fn egl_render_node(get: &dyn Fn(&CStr) -> *const c_void) -> Option<PathBuf> {
+    const EGL_DEVICE_EXT: i32 = 0x322C;
+    const EGL_DRM_DEVICE_FILE_EXT: i32 = 0x3233;
+    const EGL_DRM_RENDER_NODE_FILE_EXT: i32 = 0x3377;
+    type GetCurrentDisplay = unsafe extern "C" fn() -> *mut c_void;
+    type QueryDisplayAttrib = unsafe extern "C" fn(*mut c_void, i32, *mut isize) -> u32;
+    type QueryDeviceString = unsafe extern "C" fn(*mut c_void, i32) -> *const std::ffi::c_char;
+
+    let from_egl = || -> Option<PathBuf> {
+        let load = |name: &CStr| {
+            let p = get(name);
+            (!p.is_null()).then_some(p)
+        };
+        // SAFETY: the pointers come from EGL's loader for these exact names
+        // and signatures (EGL_EXT_device_query); an EGL context is current.
+        unsafe {
+            let current: GetCurrentDisplay = std::mem::transmute(load(c"eglGetCurrentDisplay")?);
+            let attrib: QueryDisplayAttrib =
+                std::mem::transmute(load(c"eglQueryDisplayAttribEXT")?);
+            let string: QueryDeviceString = std::mem::transmute(load(c"eglQueryDeviceStringEXT")?);
+            let dpy = current();
+            let mut device: isize = 0;
+            if dpy.is_null() || attrib(dpy, EGL_DEVICE_EXT, &mut device) == 0 || device == 0 {
+                return None;
+            }
+            let query = |name| {
+                let s = string(device as *mut c_void, name);
+                (!s.is_null()).then(|| PathBuf::from(CStr::from_ptr(s).to_string_lossy().as_ref()))
+            };
+            query(EGL_DRM_RENDER_NODE_FILE_EXT)
+                .or_else(|| query(EGL_DRM_DEVICE_FILE_EXT).and_then(|card| render_node_of(&card)))
+        }
+    };
+    from_egl().or_else(|| {
+        let nodes = render_nodes(std::path::Path::new("/dev/dri"));
+        match nodes.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn egl_render_node(_: &dyn Fn(&CStr) -> *const c_void) -> Option<PathBuf> {
+    None
+}
+
+/// `renderD*` entries of `dir`, sorted.
+#[cfg(target_os = "linux")]
+fn render_nodes(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut nodes: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+        .map(|e| PathBuf::from("/dev/dri").join(e.file_name()))
+        .collect();
+    nodes.sort();
+    nodes
+}
+
+/// The render node of the same GPU as `/dev/dri/cardN`.
+#[cfg(target_os = "linux")]
+fn render_node_of(card: &std::path::Path) -> Option<PathBuf> {
+    let name = card.file_name()?;
+    let sys = std::path::Path::new("/sys/class/drm")
+        .join(name)
+        .join("device/drm");
+    render_nodes(&sys).into_iter().next()
 }
 
 /// The window's Wayland/X11 display, for zero-copy hardware decoding on Linux.

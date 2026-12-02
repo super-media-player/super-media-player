@@ -177,6 +177,7 @@ pub const MPV_RENDER_PARAM_X11_DISPLAY: mpv_render_param_type = 8;
 pub const MPV_RENDER_PARAM_WL_DISPLAY: mpv_render_param_type = 9;
 pub const MPV_RENDER_PARAM_ADVANCED_CONTROL: mpv_render_param_type = 10;
 pub const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: mpv_render_param_type = 12;
+pub const MPV_RENDER_PARAM_DRM_DISPLAY_V2: mpv_render_param_type = 16;
 
 pub const MPV_RENDER_API_TYPE_OPENGL: &[u8] = b"opengl\0";
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
@@ -202,6 +203,17 @@ pub struct mpv_opengl_fbo {
     pub w: c_int,
     pub h: c_int,
     pub internal_format: c_int,
+}
+
+/// `MPV_RENDER_PARAM_DRM_DISPLAY_V2`. Besides mpv's own DRM output, VA-API
+/// hardware decoding uses `render_fd` to open the GPU (`fd = -1`: no KMS).
+#[repr(C)]
+pub struct mpv_opengl_drm_params_v2 {
+    pub fd: c_int,
+    pub crtc_id: c_int,
+    pub connector_id: c_int,
+    pub atomic_request_ptr: *mut *mut c_void,
+    pub render_fd: c_int,
 }
 
 pub type mpv_render_update_fn = unsafe extern "C" fn(cb_ctx: *mut c_void);
