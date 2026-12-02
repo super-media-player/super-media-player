@@ -27,7 +27,7 @@ sha2 = "0.11.1"
 # MusicBrainz disc IDs of audio CDs.
 sha1 = "0.11.0"
 # Only reads zips (the key database), so no compressor.
-zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 lofty = "0.25.5"
 # FLAC files of ripped CDs, from the exact samples (pure Rust).
 flacenc = { version = "0.5.1", default-features = false }
