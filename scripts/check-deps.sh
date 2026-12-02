@@ -85,6 +85,16 @@ for r in [head] + rows:
     print("  ".join(c.ljust(w[i]) for i, c in enumerate(r)).rstrip())
 print(f"\n{behind} direct dependencies can be updated.")
 
+# patches/: crates replaced by a changed copy. Cargo only warns when a patch
+# stops matching (after a Slint update) and quietly uses the original.
+for name, follows in [("i-slint-backend-winit", "slint")]:
+    found = [p for p in meta["packages"] if p["name"] == name]
+    lead = [p["version"] for p in meta["packages"] if p["name"] == follows]
+    if not found or any(p["source"] for p in found) or lead and found[0]["version"] not in lead:
+        print(f"\nPATCH NOT USED: {name} (patches/{name}) does not match {follows}"
+              f" {', '.join(lead)}. Copy the new release there and redo the change"
+              f" (see its SMP-PATCH.md).")
+
 # Lock entries new since the last commit that are younger than MIN_AGE.
 old = set(re.findall(r'name = "([^"]+)"\nversion = "([^"]+)"', open(sys.argv[2]).read()))
 if old:
