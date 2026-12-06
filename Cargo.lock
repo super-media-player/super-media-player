@@ -1408,8 +1408,6 @@ dependencies = [
 [[package]]
 name = "flacenc"
 version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74c892c2b5fa08f967e8b5ad29121570b4762202f2402033ce08479ec65eccd0"
 dependencies = [
  "built",
  "crc",
@@ -1895,9 +1893,9 @@ dependencies = [
 
 [[package]]
 name = "heapless"
-version = "0.8.0"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bfb9eb618601c89945a70e254898da93b13be0388091d42117462b265bb3fad"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
 dependencies = [
  "hash32",
  "stable_deref_trait",
@@ -3018,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "mpv-sys"
-version = "0.72.0"
+version = "0.73.1"
 dependencies = [
  "libloading 0.9.1",
 ]
@@ -3785,7 +3783,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "player-core"
-version = "0.72.0"
+version = "0.73.1"
 dependencies = [
  "log",
  "mpv-sys",
@@ -4783,7 +4781,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "super-media-player"
-version = "0.72.0"
+version = "0.73.1"
 dependencies = [
  "env_logger",
  "flacenc",

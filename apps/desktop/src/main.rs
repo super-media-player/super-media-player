@@ -1633,8 +1633,9 @@ fn connect_callbacks(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<S
         });
     });
     on!(on_open_location, |ui, p, text| {
+        // Added to the playlist (open or not), and played now.
         let inputs: Vec<Input> = text.lines().filter_map(parse_input).collect();
-        open_inputs(&ui, inputs, false);
+        open_inputs_as(&ui, inputs, Open::AddAndPlay);
     });
     on!(on_add_subtitle, |ui, p| {
         let dialog = rfd::AsyncFileDialog::new()
@@ -1742,6 +1743,20 @@ fn connect_callbacks(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<S
             }
             let add = ui.get_playlist_open();
             open_inputs(&ui, files.into_iter().map(Input::Path).collect(), add);
+            true
+        });
+        let weak = ui.as_weak();
+        ui.on_paste_text(move |text| {
+            // Ctrl+V with the playlist open: links (and paths) in the
+            // copied text go to the end of the list.
+            let Some(ui) = weak.upgrade() else {
+                return false;
+            };
+            let inputs: Vec<Input> = text.lines().filter_map(parse_input).collect();
+            if inputs.is_empty() {
+                return false;
+            }
+            open_inputs(&ui, inputs, true);
             true
         });
         ui.on_open_url(|url| {
@@ -2604,6 +2619,32 @@ fn open_files_dialog(ui: &AppWindow) {
 /// media; a disc (folder, image, or a VOB inside VIDEO_TS) plays as a disc.
 /// With `append`, items are queued after the current playlist.
 fn open_inputs(ui: &AppWindow, inputs: Vec<Input>, append: bool) {
+    open_inputs_as(ui, inputs, if append { Open::Add } else { Open::Replace });
+}
+
+/// How [`open_inputs_as`] treats the playlist.
+#[derive(Clone, Copy, PartialEq)]
+enum Open {
+    /// A new playlist, played now.
+    Replace,
+    /// Added at the end; plays only if nothing is playing.
+    Add,
+    /// Added at the end, and the first new item plays now.
+    AddAndPlay,
+}
+
+/// A DVD, Blu-ray or audio CD is loaded: its read-ahead settings do not suit
+/// other media, so a link opened then starts a new playlist.
+fn disc_loaded(player: &Player) -> bool {
+    player.get_string("path").is_some_and(|p| {
+        ["dvd://", "dvdnav://", "bd://", "cdda://"]
+            .iter()
+            .any(|s| p.starts_with(s))
+            || dvdmenu::is_menu_path(&p)
+    })
+}
+
+fn open_inputs_as(ui: &AppWindow, inputs: Vec<Input>, how: Open) {
     let mut items: Vec<String> = Vec::new();
     let mut disc_plan: Option<DiscPlan> = None;
     let mut missing = Vec::new();
@@ -2649,21 +2690,32 @@ fn open_inputs(ui: &AppWindow, inputs: Vec<Input>, append: bool) {
             ui.set_toast("Disc folders were skipped: open them on their own to play them".into());
         }
         let was_idle = ui.get_idle();
-        let mut mode = if append && !was_idle {
-            LoadMode::AppendPlay
-        } else {
-            LoadMode::Replace
+        let how = match how {
+            Open::AddAndPlay if disc_loaded(player) => Open::Replace,
+            Open::Add if was_idle => Open::Replace,
+            how => how,
+        };
+        let mut mode = match how {
+            Open::Replace => LoadMode::Replace,
+            Open::Add => LoadMode::AppendPlay,
+            Open::AddAndPlay => LoadMode::Append,
         };
         if mode == LoadMode::Replace {
             disc::reset_cache(player);
         }
+        let first_new = player.get_double("playlist-count").unwrap_or(0.0) as usize;
         for item in &items {
             if let Err(e) = player.load(item, mode) {
                 log::warn!("{e}");
             }
             mode = LoadMode::Append;
         }
-        if items.len() > 1 || (append && !was_idle) {
+        if how == Open::AddAndPlay
+            && let Err(e) = player.play_index(first_new)
+        {
+            log::warn!("{e}");
+        }
+        if items.len() > 1 || how == Open::Add {
             ui.set_toast(
                 match items.len() {
                     1 => "Added to the playlist".to_string(),

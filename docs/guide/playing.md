@@ -55,6 +55,10 @@ Press **L** to open it. What you open goes into it.
 - Double-click an entry to play it.
 - Type in the search field to find one.
 - The buttons at the top add files or a folder, sort, remove duplicates and clear.
+- To add links, copy them (one per line) and press **Ctrl+V** while the playlist is
+  open. They go to the end of the list; what is playing keeps playing.
+- *File → Open location…* (Ctrl+U) adds the link to the end of the list and plays it
+  right away. The rest of the list stays.
 - *File → Playlist file → Save playlist…* (Ctrl+S) saves it as M3U, PLS or XSPF; opening
   such a file plays it.
 
