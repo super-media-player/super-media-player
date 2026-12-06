@@ -1117,6 +1117,9 @@ export component AppWindow inherits Window {
     callback open-url(string);
     // Ctrl+V: plays files copied in the file manager; false when there are none.
     callback paste-files() -> bool;
+    // Ctrl+V with the playlist open: adds the copied links; false when the
+    // text holds none.
+    callback paste-text(string) -> bool;
     public function show-makemkv-key() {
         root.makemkv-open = true;
         root.refresh-makemkv();
@@ -1785,7 +1788,15 @@ export component AppWindow inherits Window {
             if (e.text == "c" && !e.modifiers.control && !e.modifiers.alt && (root.has-video || root.s-auto-crop)) { root.toggle-auto-crop(); return accept; }
             if (e.text == "s" && !e.modifiers.control) { root.screenshot(); return accept; }
             if (e.text == "v" && e.modifiers.control) {
-                if (!root.paste-files()) { root.paste-on-open = true; root.show-url(); }
+                if (root.paste-files()) { return accept; }
+                if (root.playlist-open && !root.idle) {
+                    // Slint has no clipboard call: a hidden field pastes it.
+                    clipboard.text = "";
+                    clipboard.paste();
+                    if (root.paste-text(clipboard.text)) { clipboard.text = ""; return accept; }
+                }
+                root.paste-on-open = true;
+                root.show-url();
                 return accept;
             }
             // The menu bar handles these, except where it is hidden: in
@@ -3600,6 +3611,13 @@ export component AppWindow inherits Window {
 
     // ---- popups ----
     property <bool> paste-on-open: false;
+    // Reads the clipboard's text for Ctrl+V (see the key handler).
+    clipboard := TextInput {
+        visible: false;
+        width: 0;
+        height: 0;
+        single-line: false;
+    }
     // Rip & play with several discs in: which drive?
     drive-popup := PopupWindow {
         property <length> base-x: (root.width - self.width) / 2;

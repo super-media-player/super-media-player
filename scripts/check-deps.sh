@@ -87,7 +87,7 @@ print(f"\n{behind} direct dependencies can be updated.")
 
 # patches/: crates replaced by a changed copy. Cargo only warns when a patch
 # stops matching (after a Slint update) and quietly uses the original.
-for name, follows in [("i-slint-backend-winit", "slint")]:
+for name, follows in [("i-slint-backend-winit", "slint"), ("flacenc", "flacenc")]:
     found = [p for p in meta["packages"] if p["name"] == name]
     lead = [p["version"] for p in meta["packages"] if p["name"] == follows]
     if not found or any(p["source"] for p in found) or lead and found[0]["version"] not in lead:

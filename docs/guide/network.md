@@ -33,6 +33,9 @@ which Ubuntu and most GNOME-based desktops already have.
 1. Copy the page's address in your browser.
 2. Press **Ctrl+V** in the player. (Or *File → Open location…*, Ctrl+U.)
 
+The link is added to the playlist and plays now. With the playlist open (**L**), Ctrl+V
+only adds it to the end, for later.
+
 This uses [yt-dlp](https://github.com/yt-dlp/yt-dlp), which knows about 1,800 sites. The
 packages include it. If it is missing, the player offers to install it. It updates itself
 once a week; if a site stops working, use *Tools → Setup & updates → Install / update

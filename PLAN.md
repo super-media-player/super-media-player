@@ -477,6 +477,10 @@ Items 1–12 landed in v0.39 (`basics.rs`, `mpris.rs`, `instance.rs`). Settings 
   - [ ] Signed Windows installer and notarized macOS app (need paid certificates)
 - [ ] 33. Translations and accessibility
 
+### Wish list
+
+- [ ] 34. Play torrents (magnet links and `.torrent` files) while they download — M. Likely with librqbit, which streams a torrent over a local HTTP link that mpv plays, fetching the pieces near the playback position first. Magnet links come in through Ctrl+V and Open location. Still to work out: a season pack becomes a playlist of its videos; progress while it finds peers; download folder, delete on close or keep, size limit; upload limit and stop sharing when done; a note the first time that torrents share your connection; opening `.torrent` files and magnet links from the system. First step: play the largest video, show progress, delete on close.
+
 Older ideas still open: Wayland drag and drop without XWayland (needs winit
 0.31 or our own `wl_data_device`), auto-play prompt and eject for discs, light
 theme and more compact looks.
