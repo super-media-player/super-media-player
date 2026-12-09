@@ -613,7 +613,12 @@ fn mouse(ui: &AppWindow, x: f32, y: f32, pressed: bool) {
     let scale = f64::from(window.scale_factor());
     // The menu bar sits above the content.
     let bar = f64::from(window.size().height) - f64::from(ui.get_content_height()) * scale;
-    let (px, py) = (f64::from(x) * scale, f64::from(y) * scale + bar.max(0.0));
+    // mpv draws the picture in its own area of the window.
+    let (ox, oy) = crate::video::picture_origin();
+    let (px, py) = (
+        f64::from(x) * scale - ox,
+        f64::from(y) * scale + bar.max(0.0) - oy,
+    );
     let hit = SESSION.with_borrow_mut(|s| {
         let s = s.as_mut().filter(|s| s.playing == Playing::Menu)?;
         let (vx, vy) = s.place?.to_video(px, py);
@@ -636,7 +641,7 @@ fn mouse(ui: &AppWindow, x: f32, y: f32, pressed: bool) {
     }
 }
 
-/// Where mpv draws the picture.
+/// Where mpv draws the picture, in its drawing area (see `video::picture_origin`).
 fn place(p: &Player) -> Option<spu::Place> {
     let Some(Value::Map(d)) = p.get_value("osd-dimensions") else {
         return None;

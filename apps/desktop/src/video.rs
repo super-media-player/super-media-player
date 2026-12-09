@@ -2,7 +2,8 @@
 //!
 //! Slint clears the window, calls `BeforeRendering`, then draws the UI. We
 //! render the current video frame in `BeforeRendering`, so the UI (with its
-//! transparent window background) is composited on top of the video.
+//! transparent window background) is composited on top of the video. mpv
+//! draws into an offscreen image the size of the video area, copied into place.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::{CStr, c_void};
@@ -94,6 +95,92 @@ impl Gl {
     }
 }
 
+thread_local! {
+    static ORIGIN: Cell<(f64, f64)> = const { Cell::new((0.0, 0.0)) };
+}
+
+/// Where mpv's drawing area starts in the window, in pixels from the top
+/// left. mpv's own coordinates (`osd-dimensions`, overlays) count from there.
+pub fn picture_origin() -> (f64, f64) {
+    ORIGIN.with(Cell::get)
+}
+
+/// The area the UI keeps for the picture (below the menu bar, or the
+/// visualizer window of the compact view): window pixels from the top left,
+/// `(x, y, width, height)`. `None` while it has no room.
+fn video_area(ui: &AppWindow) -> Option<(i32, i32, i32, i32)> {
+    let window = ui.window();
+    let scale = window.scale_factor() as f64;
+    let size = window.size();
+    let (w, h) = (size.width as f64, size.height as f64);
+    // The menu bar sits above the content and is not part of root.height.
+    let menu = (h - ui.get_content_height() as f64 * scale).max(0.0);
+    let x = ui.get_video_x() as f64 * scale;
+    let y = ui.get_video_y() as f64 * scale + menu;
+    let x0 = x.round().clamp(0.0, w);
+    let y0 = y.round().clamp(0.0, h);
+    let x1 = (x + ui.get_video_width() as f64 * scale)
+        .round()
+        .clamp(0.0, w);
+    let y1 = (y + ui.get_video_height() as f64 * scale)
+        .round()
+        .clamp(0.0, h);
+    let rect = (x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32);
+    (rect.2 >= 2 && rect.3 >= 2).then_some(rect)
+}
+
+/// The height of the title that lies over the top of the picture in the media
+/// player view, in window pixels from the top, menu bar included.
+fn title_bottom(ui: &AppWindow) -> f64 {
+    let window = ui.window();
+    let scale = window.scale_factor() as f64;
+    let menu = (window.size().height as f64 - ui.get_content_height() as f64 * scale).max(0.0);
+    if ui.get_s_view_mode() != 0 { 0.0 } else { 56.0 * scale + menu }
+}
+
+/// `osd-margin-x`, `osd-margin-y` for mpv drawing only `rect`: text that
+/// scripts show (top left) stays clear of the title. mpv counts these as if
+/// its drawing area were 720 high.
+fn osd_margins(ui: &AppWindow, (_, y, _, h): (i32, i32, i32, i32)) -> [i32; 2] {
+    let title = (title_bottom(ui) - y as f64).max(0.0);
+    [25, (title / h as f64 * 720.0 + 10.0).min(600.0).round() as i32]
+}
+
+/// Where mpv puts the picture when it draws the whole window (no offscreen
+/// drawing): video margins in fractions of the window, and the OSD margins.
+fn whole_window_layout(ui: &AppWindow) -> Option<([f64; 4], [i32; 2])> {
+    let window = ui.window();
+    let scale = window.scale_factor() as f64;
+    let size = window.size();
+    let (w, h) = (size.width as f64, size.height as f64);
+    if w < 1.0 || h < 1.0 {
+        return None;
+    }
+    // The menu bar sits above the content and is not part of root.height.
+    let menu = (h - ui.get_content_height() as f64 * scale).max(0.0);
+    let (x, y) = (
+        ui.get_video_x() as f64 * scale,
+        ui.get_video_y() as f64 * scale + menu,
+    );
+    let (vw, vh) = (
+        ui.get_video_width() as f64 * scale,
+        ui.get_video_height() as f64 * scale,
+    );
+    let clamp = |v: f64| (v.clamp(0.0, 0.95) * 1000.0).round() / 1000.0;
+    let m = [
+        clamp(x / w),
+        clamp(y / h),
+        clamp((w - x - vw) / w),
+        clamp((h - y - vh) / h),
+    ];
+    let title = (title_bottom(ui) - y).max(0.0) / h;
+    let osd = [
+        (m[0] * w / h * 720.0 + 25.0).min(300.0).round() as i32,
+        ((m[1] + title) * 720.0 + 10.0).min(600.0).round() as i32,
+    ];
+    Some((m, osd))
+}
+
 /// Dev aid: save the composited window (video + UI) to a PPM file after a delay.
 pub struct SnapshotRequest {
     pub path: PathBuf,
@@ -113,8 +200,11 @@ pub struct VideoRenderer {
     snapshot: Option<(SnapshotRequest, Instant)>,
     on_first_frame: Option<Box<dyn FnOnce()>>,
     on_ready: Option<Box<dyn FnOnce()>>,
-    /// mpv video margins (left, top, right, bottom) last sent to mpv.
-    margins: Rc<Cell<[f64; 4]>>,
+    /// mpv's picture, drawn offscreen (picture.rs).
+    picture: Option<crate::picture::Picture>,
+    /// Video margins (left, top, right, bottom) and `osd-margin-x`,
+    /// `osd-margin-y` last sent to mpv.
+    sent: Cell<Option<([f64; 4], [i32; 2])>>,
     /// The MilkDrop visualizer, while it is on (milkdrop.rs).
     milkdrop: Option<crate::milkdrop::Renderer>,
     /// projectM failed to start in this context: don't retry every frame.
@@ -146,7 +236,8 @@ impl VideoRenderer {
             snapshot: snapshot.map(|s| (s, Instant::now())),
             on_first_frame: Some(Box::new(on_first_frame)),
             on_ready: Some(Box::new(on_ready)),
-            margins: Rc::new(Cell::new([0.0; 4])),
+            picture: None,
+            sent: Cell::new(None),
             milkdrop: None,
             milkdrop_failed: false,
             corners: None,
@@ -163,6 +254,12 @@ impl VideoRenderer {
             RenderingState::RenderingSetup => {
                 if let GraphicsAPI::NativeOpenGL { get_proc_address } = api {
                     self.gl = Gl::load(*get_proc_address);
+                    self.picture = crate::picture::Picture::new(*get_proc_address);
+                    if self.picture.is_none() {
+                        log::warn!(
+                            "no offscreen drawing (needs OpenGL 3.2): video fills the window"
+                        );
+                    }
                     self.corners = crate::frame::Corners::new(*get_proc_address);
                 } else {
                     log::error!(
@@ -182,12 +279,32 @@ impl VideoRenderer {
                     // Always let mpv process its update so it doesn't stall.
                     ctx.update();
                     if self.active.get() {
-                        self.update_margins(ui);
                         let [fbo] = gl.integers::<1>(GL_FRAMEBUFFER_BINDING);
                         let viewport = gl.integers::<4>(GL_VIEWPORT);
-                        if let Err(e) = ctx.render(fbo, size.width as i32, size.height as i32, true)
-                        {
-                            log::warn!("{e}");
+                        match (self.picture.as_mut(), video_area(ui)) {
+                            (Some(picture), Some(rect)) => {
+                                ORIGIN.set((rect.0 as f64, rect.1 as f64));
+                                picture.draw(ctx, fbo as u32, size.height as i32, Some(rect));
+                                self.send_layout(ui, [0.0; 4], osd_margins(ui, rect));
+                            }
+                            // No room for the picture: mpv still draws (out of
+                            // sight), or it waits for each frame and stutters.
+                            (Some(picture), None) => {
+                                ORIGIN.set((0.0, 0.0));
+                                picture.draw(ctx, fbo as u32, size.height as i32, None);
+                            }
+                            // No offscreen drawing: mpv draws the whole window and
+                            // margins keep the picture in its area.
+                            (None, _) => {
+                                ORIGIN.set((0.0, 0.0));
+                                if let Some((m, osd)) = whole_window_layout(ui) {
+                                    self.send_layout(ui, m, osd);
+                                }
+                                let (w, h) = (size.width as i32, size.height as i32);
+                                if let Err(e) = ctx.render(fbo, w, h, true) {
+                                    log::warn!("{e}");
+                                }
+                            }
                         }
                         // mpv changes the viewport; give the UI renderer its own back.
                         unsafe {
@@ -229,6 +346,7 @@ impl VideoRenderer {
                 self.maybe_snapshot(ui);
             }
             RenderingState::RenderingTeardown => {
+                self.picture = None;
                 self.milkdrop = None;
                 self.milkdrop_failed = false;
                 self.corners = None;
@@ -257,79 +375,33 @@ impl VideoRenderer {
         let Some(md) = self.milkdrop.as_mut() else {
             return;
         };
-        let window = ui.window();
-        let scale = window.scale_factor() as f64;
-        let h = window.size().height as f64;
-        let menu = (h - ui.get_content_height() as f64 * scale).max(0.0);
-        let x = ui.get_video_x() as f64 * scale;
-        let top = ui.get_video_y() as f64 * scale + menu;
-        let (vw, vh) = (
-            ui.get_video_width() as f64 * scale,
-            ui.get_video_height() as f64 * scale,
-        );
+        let Some((x, top, w, h)) = video_area(ui) else {
+            return;
+        };
+        let win_h = ui.window().size().height as i32;
         let [fbo] = gl.integers::<1>(GL_FRAMEBUFFER_BINDING);
-        let rect = (
-            x.round() as i32,
-            (h - top - vh).round().max(0.0) as i32,
-            vw.round() as i32,
-            vh.round() as i32,
-        );
-        md.draw(fbo as u32, rect);
+        md.draw(fbo as u32, (x, win_h - top - h, w, h));
     }
 
-    /// Keep the picture inside the area the UI reserves for it: below the menu
-    /// bar, or the visualizer window of the compact view. mpv takes that as
-    /// margins in fractions of the window. They are set from a timer, because
-    /// calling into mpv from inside the render callback can deadlock with it.
-    fn update_margins(&self, ui: &AppWindow) {
-        let window = ui.window();
-        let scale = window.scale_factor() as f64;
-        let size = window.size();
-        let (w, h) = (size.width as f64, size.height as f64);
-        if w < 1.0 || h < 1.0 {
-            return;
-        }
-        // The menu bar sits above the content and is not part of root.height.
-        let menu = (h - ui.get_content_height() as f64 * scale).max(0.0);
-        let (x, y) = (
-            ui.get_video_x() as f64 * scale,
-            ui.get_video_y() as f64 * scale + menu,
-        );
-        let (vw, vh) = (
-            ui.get_video_width() as f64 * scale,
-            ui.get_video_height() as f64 * scale,
-        );
-        let clamp = |v: f64| (v.clamp(0.0, 0.95) * 1000.0).round() / 1000.0;
-        let m = [
-            clamp(x / w),
-            clamp(y / h),
-            clamp((w - x - vw) / w),
-            clamp((h - y - vh) / h),
-        ];
-        if m == self.margins.get() {
-            return;
-        }
-        self.margins.set(m);
-        log::debug!(
-            "video area: window {w}x{h}, menu {menu}, rect {x},{y} {vw}x{vh} → margins {m:?}"
-        );
+    /// Send mpv where to draw: video margins in fractions of its drawing
+    /// area (all zero when it draws only the video area), and how far text
+    /// that scripts show stays from the top left. Only changes are sent, from
+    /// a timer, because calling into mpv from inside the render callback can
+    /// deadlock with it.
+    fn send_layout(&self, ui: &AppWindow, m: [f64; 4], osd: [i32; 2]) {
         let Some(player) = self.player.get().cloned() else {
             return;
         };
-        // Text scripts show (top left) goes inside the picture's area too, and
-        // under the title. mpv counts these as if the window were 720 high.
-        let title = if ui.get_s_view_mode() != 0 {
-            0.0
-        } else {
-            56.0 * scale / h
-        };
-        let osd = [
-            (m[0] * w / h * 720.0 + 25.0).min(300.0),
-            ((m[1] + title) * 720.0 + 10.0).min(600.0),
-        ];
+        if self.sent.replace(Some((m, osd))) == Some((m, osd)) {
+            return;
+        }
+        log::debug!(
+            "video layout: window {:?}, margins {m:?}, osd {osd:?}",
+            ui.window().size()
+        );
         slint::Timer::single_shot(Duration::ZERO, move || {
             for (name, v) in ["osd-margin-x", "osd-margin-y"].iter().zip(osd) {
-                let _ = player.set_string(name, &format!("{v:.0}"));
+                let _ = player.set_string(name, &v.to_string());
             }
             for (name, v) in ["left", "top", "right", "bottom"].iter().zip(m) {
                 if let Err(e) = player.set_double(&format!("video-margin-ratio-{name}"), v) {
