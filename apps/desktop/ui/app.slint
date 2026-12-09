@@ -1004,7 +1004,7 @@ export component AppWindow inherits Window {
     property <bool> show-spectrum: root.s-visualizer == 2;
 
     // Where mpv should draw video or the visualizer, in this window's content
-    // coordinates; main.rs turns it into mpv's video margins.
+    // coordinates; video.rs draws mpv's picture there.
     out property <length> content-height: root.height;
     out property <length> video-x: root.view == 1 ? compact-view.vis-x : root.view == 2 ? classic-view.vis-x : root.view == 3 ? silver-view.vis-x : 0px;
     out property <length> video-y: root.view == 1 ? compact-view.vis-y : root.view == 2 ? classic-view.vis-y : root.view == 3 ? silver-view.vis-y : root.dvd-fit ? 56px : 0px;

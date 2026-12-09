@@ -34,12 +34,14 @@ mod pace;
 mod palette;
 mod party;
 mod pcm;
+mod picture;
 mod playlists;
 mod process;
 mod overlay;
 mod pitch;
 mod pulse;
 mod remote;
+mod resize;
 mod resume;
 mod ripper;
 mod scripts;
@@ -2511,6 +2513,9 @@ fn attach_drop_handler(window: &slint::Window, weak: slint::Weak<AppWindow>, alw
         };
         if !always_add {
             frame::window_event(&ui, event);
+            if let WindowEvent::Resized(_) = event {
+                with_player(resize::resized);
+            }
         }
         match event {
             WindowEvent::CursorMoved { position, .. } if !always_add => {

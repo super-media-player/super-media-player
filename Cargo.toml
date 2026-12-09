@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/mpv-sys", "crates/player-core", "apps/desktop"]
 
 [workspace.package]
-version = "0.73.1"
+version = "0.74.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["Dumitru Orlov"]
