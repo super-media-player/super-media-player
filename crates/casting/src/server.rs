@@ -4,7 +4,7 @@
 //! only while casting.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -25,8 +25,10 @@ pub type Lazy = Arc<OnceLock<Vec<u8>>>;
 #[derive(Clone)]
 pub enum Content {
     File(PathBuf),
-    /// Passed on from another server.
-    Remote(String),
+    /// The same for one that has no path here (Android hands over open files).
+    Open(Arc<std::fs::File>),
+    /// Passed on from another server, which wants these headers.
+    Remote(String, Vec<(String, String)>),
     /// Converted while it is sent.
     Live(Arc<Job>),
     /// Filled in by another thread.
@@ -61,7 +63,7 @@ struct Shared {
     token: String,
     items: Mutex<HashMap<String, Item>>,
     stop: AtomicBool,
-    /// Requests for something we serve.
+    /// Requests of others for something we serve.
     hits: AtomicU64,
     clients: AtomicUsize,
 }
@@ -101,7 +103,7 @@ impl Server {
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let shared = Arc::new(Shared {
-            token: crate::remote::secret(),
+            token: crate::net::secret(),
             items: Mutex::default(),
             stop: AtomicBool::new(false),
             hits: AtomicU64::new(0),
@@ -153,10 +155,19 @@ impl Server {
 
     /// Stop serving everything; transfers under way end.
     pub fn clear(&self) {
+        self.clear_but("");
+    }
+
+    /// The same for all but the one with this name.
+    pub fn clear_but(&self, name: &str) {
         if let Ok(mut m) = self.shared.items.lock() {
-            for (_, i) in m.drain() {
-                i.cancel.store(true, Ordering::Relaxed);
-            }
+            m.retain(|n, i| {
+                let stays = n == name;
+                if !stays {
+                    i.cancel.store(true, Ordering::Relaxed);
+                }
+                stays
+            });
         }
     }
 
@@ -259,7 +270,11 @@ fn serve(stream: TcpStream, sh: &Shared) -> std::io::Result<()> {
         name.unwrap_or(""),
         req.range
     );
-    sh.hits.fetch_add(1, Ordering::Relaxed);
+    // (FFmpeg, converting here, reads from us too.)
+    let ours = out.stream.peer_addr()?.ip() == out.stream.local_addr()?.ip();
+    if !ours {
+        sh.hits.fetch_add(1, Ordering::Relaxed);
+    }
     out.cancel = item.cancel.clone();
     let head_only = req.method == "HEAD";
     if req.method == "OPTIONS" {
@@ -277,33 +292,16 @@ fn serve(stream: TcpStream, sh: &Shared) -> std::io::Result<()> {
     }
     match &item.content {
         Content::File(path) => {
-            let mut f = match std::fs::File::open(path) {
+            let f = match std::fs::File::open(path) {
                 Ok(f) => f,
                 Err(e) => {
                     log::warn!("cast: {}: {e}", path.display());
                     return out.head("404 Not Found", "text/plain", Some(0), "");
                 }
             };
-            let size = f.metadata()?.len();
-            extra += "Accept-Ranges: bytes\r\n";
-            let (status, first, len) = match req.range.as_deref().map(|r| parse_range(r, size)) {
-                Some(Ok(Some((a, b)))) => {
-                    extra += &format!("Content-Range: bytes {a}-{b}/{size}\r\n");
-                    ("206 Partial Content", a, b - a + 1)
-                }
-                Some(Err(())) => {
-                    extra += &format!("Content-Range: bytes */{size}\r\n");
-                    return out.head("416 Range Not Satisfiable", "text/plain", Some(0), &extra);
-                }
-                _ => ("200 OK", 0, size),
-            };
-            out.head(status, &item.mime, Some(len), &extra)?;
-            if !head_only {
-                f.seek(SeekFrom::Start(first))?;
-                out.copy(&mut f.take(len))?;
-            }
-            Ok(())
+            send_file(&mut out, &f, &item, &req, head_only, extra)
         }
+        Content::Open(f) => send_file(&mut out, f, &item, &req, head_only, extra),
         Content::Text(lazy) => {
             // Still being read out of the file: give it a while.
             for _ in 0..600 {
@@ -319,7 +317,9 @@ fn serve(stream: TcpStream, sh: &Shared) -> std::io::Result<()> {
             }
             Ok(())
         }
-        Content::Remote(url) => relay(&mut out, url, &item, &req, head_only, &extra),
+        Content::Remote(url, headers) => {
+            relay(&mut out, (url, headers), &item, &req, head_only, &extra)
+        }
         Content::Live(job) => {
             // It has no bytes to jump to: only its start.
             let later = req
@@ -342,6 +342,52 @@ fn serve(stream: TcpStream, sh: &Shared) -> std::io::Result<()> {
             result
         }
     }
+}
+
+/// Reads a file from a place of its own: others may read the same open one.
+struct Part<'a> {
+    file: &'a std::fs::File,
+    at: u64,
+}
+
+impl Read for Part<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(self.file, buf, self.at)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(self.file, buf, self.at)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+/// The file, or the part of it that was asked for.
+fn send_file(
+    out: &mut Out,
+    file: &std::fs::File,
+    item: &Item,
+    req: &Request,
+    head_only: bool,
+    mut extra: String,
+) -> std::io::Result<()> {
+    let size = file.metadata()?.len();
+    extra += "Accept-Ranges: bytes\r\n";
+    let (status, first, len) = match req.range.as_deref().map(|r| parse_range(r, size)) {
+        Some(Ok(Some((a, b)))) => {
+            extra += &format!("Content-Range: bytes {a}-{b}/{size}\r\n");
+            ("206 Partial Content", a, b - a + 1)
+        }
+        Some(Err(())) => {
+            extra += &format!("Content-Range: bytes */{size}\r\n");
+            return out.head("416 Range Not Satisfiable", "text/plain", Some(0), &extra);
+        }
+        _ => ("200 OK", 0, size),
+    };
+    out.head(status, &item.mime, Some(len), &extra)?;
+    if !head_only {
+        out.copy(&mut Part { file, at: first }.take(len))?;
+    }
+    Ok(())
 }
 
 fn live(out: &mut Out, job: &Job, item: &Item, chunks: bool, extra: &str) -> std::io::Result<()> {
@@ -374,7 +420,7 @@ fn live(out: &mut Out, job: &Job, item: &Item, chunks: bool, extra: &str) -> std
 /// asked for.
 fn relay(
     out: &mut Out,
-    url: &str,
+    (url, headers): (&str, &[(String, String)]),
     item: &Item,
     req: &Request,
     head_only: bool,
@@ -386,6 +432,9 @@ fn relay(
             concat!("SuperMediaPlayer/", env!("CARGO_PKG_VERSION")),
         )
         .header("Accept-Encoding", "identity");
+    for (name, value) in headers {
+        call = call.header(name, value);
+    }
     if let Some(r) = &req.range {
         call = call.header("Range", r);
     }
@@ -574,7 +623,7 @@ mod tests {
         // Passed on from another server (here: ours), parts included.
         let relay = server.add(
             "2/b.mp4",
-            Item::new(Content::Remote(url.clone()), "audio/mpeg"),
+            Item::new(Content::Remote(url.clone(), Vec::new()), "audio/mpeg"),
         );
         let (h, b) = get(&relay, "Range: bytes=1-3\r\n");
         assert!(

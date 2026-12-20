@@ -11,27 +11,20 @@
 //!   (a converted stream is restarted at the new place);
 //! - what the device says → the window's position, pause and volume.
 
-mod chromecast;
-pub mod convert;
-pub mod discovery;
-mod dlna;
-mod server;
-mod session;
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use player_core::{Player, Seek, Value};
+use casting::convert::{self, Plan, Quality, Source, Target, VideoOut};
+use casting::discovery::{self, Device, Kind};
+use casting::send::{self, Offer};
+use casting::server::Server;
+use casting::session::{self, Cmd, Phase, Session};
+use player_core::{Player, Seek};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::settings::{self, Settings};
 use crate::{AppWindow, CastDevice};
-use convert::{AudioTrack, Job, Plan, Quality, Source, SubTrack, Target, VideoOut, VideoTrack};
-use discovery::{Device, Kind};
-use server::{Content, Item, Lazy, Server};
-use session::{Cmd, Media, Phase, Session};
 
 /// A search lasts this long.
 const SEARCH: Duration = Duration::from_secs(5);
@@ -70,7 +63,7 @@ struct Active {
     server: Server,
     loaded: Option<Loaded>,
     /// The subtitles last read, for the next start of the same film.
-    cues: Option<(String, Arc<std::sync::OnceLock<Vec<convert::Cue>>>)>,
+    cues: Option<(String, send::Cues)>,
     /// Where the next file sent starts, when not where the player here is.
     start_at: Option<f64>,
     paused: bool,
@@ -899,170 +892,23 @@ fn hand_over(id: u64, base: f64, start: f64, paused: bool) {
         l.sent = true;
         l.base = base;
         l.at = Instant::now();
-        let (src, plan) = (l.source.clone(), l.plan.clone());
-        let content = if plan.direct {
-            if src.path.contains("://") {
-                Content::Remote(src.path.clone())
-            } else {
-                Content::File(src.path.clone().into())
-            }
-        } else {
-            Content::Live(Arc::new(Job {
-                source: src.clone(),
-                plan: plan.clone(),
-                start: base,
-            }))
-        };
-        // Text subtitles go along; the device draws them.
-        let has_text = plan.video != VideoOut::None
-            && a.device.video
-            && src.video.is_some()
-            && !plan.burn
-            && src.sub.as_ref().is_some_and(|s| !s.is_picture());
-        let (mut vtt, mut srt) = (None, None);
-        if has_text {
-            let key = format!("{}\n{:?}", src.path, src.sub);
-            let cues = match &a.cues {
-                Some((k, c)) if *k == key => c.clone(),
-                _ => {
-                    let c: Arc<std::sync::OnceLock<Vec<convert::Cue>>> = Arc::default();
-                    a.cues = Some((key, c.clone()));
-                    c
-                }
-            };
-            let (v, s) = (Lazy::default(), Lazy::default());
-            vtt = Some(a.server.add(
-                &format!("{id}/subtitles.vtt"),
-                Item::new(Content::Text(v.clone()), "text/vtt; charset=utf-8"),
-            ));
-            srt = Some(a.server.add(
-                &format!("{id}/subtitles.srt"),
-                Item::new(Content::Text(s.clone()), "text/srt; charset=utf-8"),
-            ));
-            let (src, shift) = (src.clone(), src.sub_delay - base);
-            std::thread::spawn(move || {
-                let list = cues.get_or_init(|| convert::read_cues(&src));
-                let _ = v.set(convert::write_cues(list, shift, true).into_bytes());
-                let _ = s.set(convert::write_cues(list, shift, false).into_bytes());
-            });
-        }
-        let mut item = Item::new(content, &plan.mime);
-        item.dlna = convert::dlna_features(plan.direct);
-        item.srt = srt.clone();
-        let features = item.dlna.clone();
-        // Some TVs go by the ending of the link.
-        let ext = ending(&src, &plan);
-        let url = a.server.add(&format!("{id}/media.{ext}"), item);
-        let art = src.art.as_ref().map(|f| {
-            let png = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
-            let (name, mime) = if png {
-                ("cover.png", "image/png")
-            } else {
-                ("cover.jpg", "image/jpeg")
-            };
-            a.server.add(
-                &format!("{id}/{name}"),
-                Item::new(Content::File(f.clone()), mime),
-            )
-        });
-        a.session.send(Cmd::Load(Box::new(Media {
+        let offer = Offer {
             id,
-            url,
-            mime: plan.mime.clone(),
-            title: src.title.clone(),
-            artist: src.artist.clone(),
-            album: src.album.clone(),
-            art,
-            vtt,
-            srt,
-            start: (start - base).max(0.0),
-            duration: (src.duration - base).max(0.0),
-            video: src.video.is_some() && a.device.video,
+            src: &l.source,
+            plan: &l.plan,
+            base,
+            start,
             paused,
-            dlna: features,
-        })));
+            video: a.device.video,
+        };
+        let media = send::offer(&a.server, &offer, &mut a.cues);
+        a.session.send(Cmd::Load(Box::new(media)));
     });
-}
-
-fn ending(src: &Source, plan: &Plan) -> String {
-    if !plan.direct {
-        return match plan.container {
-            convert::Container::Mp4 => "mp4",
-            convert::Container::Ts => "ts",
-            convert::Container::Mp3 => "mp3",
-            convert::Container::Flac => "flac",
-        }
-        .into();
-    }
-    std::path::Path::new(src.path.split('?').next().unwrap_or(""))
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or_else(|| "bin".into())
 }
 
 /// What is playing, as the planner needs it.
 fn gather(ui: &AppWindow, p: &Player, s: &Settings, path: &str) -> Source {
-    let list = p.get_value("track-list").unwrap_or_default();
-    let tracks = list.as_array();
-    let text = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-    let int = |t: &Value, k: &str| t.get(k).and_then(Value::as_i64);
-    let flag = |t: &Value, k: &str| t.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let of = |kind: &'static str| {
-        tracks
-            .iter()
-            .filter(move |t| t.get("type").and_then(Value::as_str) == Some(kind))
-    };
-    let embedded = |kind| of(kind).filter(|t| !flag(t, "external")).count() as i64;
-    let outside = |t: &Value| {
-        flag(t, "external")
-            .then(|| text(t, "external-filename"))
-            .filter(|f| !f.is_empty())
-    };
-    let gamma = p.get_string("video-params/gamma").unwrap_or_default();
-    let format = [
-        "video-params/hw-pixelformat",
-        "video-params/pixelformat",
-        "video-dec-params/pixelformat",
-    ]
-    .iter()
-    .filter_map(|n| p.get_string(n))
-    .collect::<String>();
-    let video = of("video")
-        .find(|t| flag(t, "selected") && !flag(t, "albumart"))
-        .map(|t| VideoTrack {
-            id: int(t, "id").unwrap_or(1),
-            index: int(t, "ff-index"),
-            codec: text(t, "codec"),
-            width: int(t, "demux-w").unwrap_or(0),
-            height: int(t, "demux-h").unwrap_or(0),
-            ten_bit: ["p010", "p10", "p012", "p12", "p016"]
-                .iter()
-                .any(|f| format.contains(f)),
-            hdr: gamma == "pq" || gamma == "hlg",
-        });
-    let first = of("audio").next().and_then(|t| int(t, "id"));
-    let audio = of("audio")
-        .find(|t| flag(t, "selected"))
-        .map(|t| AudioTrack {
-            id: int(t, "id").unwrap_or(1),
-            index: int(t, "ff-index"),
-            codec: text(t, "codec"),
-            channels: int(t, "demux-channel-count").unwrap_or(2),
-            rate: int(t, "demux-samplerate").unwrap_or(0),
-            first: int(t, "id") == first,
-            file: outside(t),
-            embedded: embedded("audio"),
-        });
-    let sub = of("sub")
-        .find(|t| flag(t, "selected") && int(t, "main-selection").unwrap_or(0) == 0)
-        .map(|t| SubTrack {
-            id: int(t, "id").unwrap_or(1),
-            index: int(t, "ff-index"),
-            codec: text(t, "codec"),
-            file: outside(t),
-            embedded: embedded("sub"),
-        });
+    let found = send::describe(p, path, false);
     let mut site = Vec::new();
     if path.starts_with("http") {
         site.push(("ytdl".to_owned(), "yes".to_owned()));
@@ -1074,21 +920,23 @@ fn gather(ui: &AppWindow, p: &Player, s: &Settings, path: &str) -> Source {
     let art = (!path.contains("://"))
         .then(|| crate::musicinfo::find_local_cover(path))
         .flatten()
-        .filter(|_| video.is_none());
+        .filter(|_| found.video.is_none());
+    // From the player: the window may still show the file before.
+    let tag = |name: &str| {
+        p.get_string(&format!("metadata/by-key/{name}"))
+            .unwrap_or_default()
+    };
     Source {
-        path: path.to_owned(),
-        stream: p.get_string("stream-open-filename").unwrap_or_default(),
-        format: p.get_string("file-format").unwrap_or_default(),
-        duration: p.get_double("duration").unwrap_or(0.0),
-        title: ui.get_media_title().into(),
-        artist: ui.get_media_artist().into(),
-        album: ui.get_media_album().into(),
+        title: p
+            .get_string("media-title")
+            .unwrap_or_else(|| ui.get_media_title().into()),
+        artist: Some(tag("artist"))
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| tag("album_artist")),
+        album: tag("album"),
         art,
-        video,
-        audio,
-        sub,
-        sub_delay: p.get_double("sub-delay").unwrap_or(0.0),
         site,
+        ..found
     }
 }
 

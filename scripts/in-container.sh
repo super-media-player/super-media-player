@@ -16,7 +16,11 @@ if [[ "${1:-}" == --image* ]]; then
     refresh="${1#--image}"
     refresh="${refresh#=}"
     shift
+    # The label tells which Containerfile it was built from, so that the build
+    # machine notices when that changed.
+    from=$(sha256sum <"$root/packaging/linux/build.Containerfile")
     podman build --pull=newer ${refresh:+--build-arg "REFRESH=$refresh"} -t "$image" \
+        --label "smp.containerfile=${from%% *}" \
         -f "$root/packaging/linux/build.Containerfile" "$root/packaging/linux"
     [[ $# -eq 0 ]] && exit 0
 fi

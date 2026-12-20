@@ -7,11 +7,20 @@ use std::time::{Duration, Instant};
 
 use super::discovery::Device;
 use super::session::{Cmd, Media, Phase, Shared, update};
-use crate::network;
-use crate::network::xml_escape;
+use crate::net::{self, xml_escape};
 
 /// Failed status calls in a row before the renderer counts as gone.
 const MAX_MISSES: u32 = 6;
+/// TVs refuse commands while they are still busy with the one before (opening
+/// a link, or asking on the screen whether this is allowed).
+const BUSY: &str = "it can't do that right now";
+/// Samsung TVs say so while they ask on the screen whether this device may
+/// play, and after "Deny".
+const LOCKED: &str =
+    "the TV doesn't let this device play. Answer its question, or allow the device in its settings";
+/// Try that long to start playing.
+const PATIENCE: Duration = Duration::from_secs(12);
+const AGAIN: Duration = Duration::from_millis(400);
 
 struct Renderer<'a> {
     d: &'a Device,
@@ -35,7 +44,7 @@ pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String
         .map_err(|e| format!("{} didn't answer ({e})", d.name))?;
     let sink = r.sink();
     if let Some(u) = &d.dlna.rendering_scpd
-        && let Some(m) = network::get_text(u).ok().and_then(|x| volume_max(&x))
+        && let Some(m) = net::get_text(u).ok().and_then(|x| volume_max(&x))
     {
         r.max_volume = m;
     }
@@ -64,8 +73,9 @@ pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String
                 }
                 seen_playing = false;
                 start_at = (m.start > 1.0).then_some(m.start);
+                let opened = r.open(&m);
                 since_load = Instant::now();
-                match r.open(&m) {
+                match opened {
                     Ok(()) => loaded = Some(*m),
                     Err(e) => {
                         loaded = None;
@@ -80,14 +90,25 @@ pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String
                 return Ok(());
             }
             Ok(cmd) => {
-                if matches!(cmd, Cmd::Play)
-                    && let Some(m) = &mut loaded
-                {
-                    m.paused = false;
+                let on = loaded.is_some();
+                if let Some(m) = &mut loaded {
+                    match cmd {
+                        Cmd::Play => m.paused = false,
+                        Cmd::Pause => m.paused = true,
+                        _ => {}
+                    }
                 }
                 let result = match cmd {
-                    Cmd::Play => r.av("Play", "<Speed>1</Speed>"),
-                    Cmd::Pause => r.av("Pause", ""),
+                    // There is nothing of ours on it.
+                    Cmd::Play | Cmd::Pause | Cmd::Seek(_) if !on => Ok(String::new()),
+                    Cmd::Play => r.play(),
+                    // Not playing yet: paused once it does, see below.
+                    Cmd::Pause if !seen_playing => Ok(String::new()),
+                    Cmd::Pause => r.patiently(Duration::from_secs(2), || r.av("Pause", "")),
+                    Cmd::Seek(t) if !seen_playing => {
+                        start_at = Some(t);
+                        Ok(String::new())
+                    }
                     Cmd::Seek(t) => {
                         let done = r.seek(t);
                         if done.is_ok() {
@@ -165,14 +186,19 @@ pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String
         };
         match phase {
             Phase::Playing => {
+                let first = !seen_playing;
                 seen_playing = true;
-                if let Some(t) = start_at.take() {
-                    if let Err(e) = r.seek(t) {
-                        update(status, |s| s.note = Some(format!("{}: {e}", d.name)));
-                    }
-                    if m.paused {
-                        let _ = r.av("Pause", "");
-                    }
+                let place = start_at.take();
+                if let Some(t) = place
+                    && let Err(e) = r.seek(t)
+                {
+                    log::info!("{}: start at {t:.0} s: {e}", d.name);
+                    update(status, |s| s.note = Some(format!("{}: {e}", d.name)));
+                }
+                if first && m.paused {
+                    let _ = r.patiently(Duration::from_secs(2), || r.av("Pause", ""));
+                }
+                if place.is_some() || (first && m.paused) {
                     continue;
                 }
             }
@@ -209,18 +235,48 @@ impl Renderer<'_> {
             xml_escape(&m.url),
             xml_escape(&didl(m))
         );
-        self.av("SetAVTransportURI", &body)?;
+        self.patiently(PATIENCE * 2, || self.av("SetAVTransportURI", &body))
+            .inspect_err(|e| log::warn!("{}: the link: {e}", self.d.name))?;
         if !m.paused || m.start > 1.0 {
-            self.av("Play", "<Speed>1</Speed>")?;
+            self.play()
+                .inspect_err(|e| log::warn!("{}: play: {e}", self.d.name))?;
         }
         Ok(())
     }
 
+    fn play(&self) -> Result<String, String> {
+        self.patiently(PATIENCE, || {
+            let done = self.av("Play", "<Speed>1</Speed>");
+            // Some start by themselves, and refuse to be told.
+            if done.as_ref().is_err_and(|e| e == BUSY)
+                && self.transport_state().is_ok_and(|(s, _)| s == "PLAYING")
+            {
+                return Ok(String::new());
+            }
+            done
+        })
+    }
+
     fn seek(&self, t: f64) -> Result<String, String> {
-        self.av(
-            "Seek",
-            &format!("<Unit>REL_TIME</Unit><Target>{}</Target>", clock(t)),
-        )
+        let args = format!("<Unit>REL_TIME</Unit><Target>{}</Target>", clock(t));
+        self.patiently(Duration::from_secs(4), || self.av("Seek", &args))
+    }
+
+    /// Again while it is busy.
+    fn patiently(
+        &self,
+        patience: Duration,
+        f: impl Fn() -> Result<String, String>,
+    ) -> Result<String, String> {
+        let since = Instant::now();
+        loop {
+            let done = f();
+            let wait = done.as_ref().is_err_and(|e| e == BUSY || e == LOCKED);
+            if !wait || since.elapsed() > patience {
+                return done;
+            }
+            std::thread::sleep(AGAIN);
+        }
     }
 
     /// CurrentTransportState and CurrentTransportStatus.
@@ -290,10 +346,15 @@ impl Renderer<'_> {
              <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
              <s:Body><u:{action} xmlns:u=\"{service}\">{args}</u:{action}></s:Body></s:Envelope>"
         );
+        // The TV may look at the link first, or ask its viewers.
+        let patience = if action == "SetAVTransportURI" { 25 } else { 8 };
         let mut resp = self
             .agent
             .post(url)
-            .header("User-Agent", network::AGENT)
+            .config()
+            .timeout_global(Some(Duration::from_secs(patience)))
+            .build()
+            .header("User-Agent", net::AGENT)
             .header("Content-Type", "text/xml; charset=\"utf-8\"")
             .header("SOAPAction", format!("\"{service}#{action}\""))
             .send(body.as_bytes())
@@ -310,7 +371,8 @@ impl Renderer<'_> {
         }
         let code = field(&xml, "errorCode").unwrap_or_default();
         Err(match code.as_str() {
-            "701" => "it can't do that right now".into(),
+            "701" => BUSY.into(),
+            "705" => LOCKED.into(),
             "704" | "714" => "it can't play this format".into(),
             "710" | "711" => "it can't seek in this".into(),
             "716" => "it couldn't reach this computer".into(),

@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/mpv-sys", "crates/player-core", "apps/desktop"]
+members = ["crates/mpv-sys", "crates/player-core", "crates/online", "crates/casting", "apps/desktop", "apps/android"]
 
 [workspace.package]
-version = "0.74.3"
+version = "0.91.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["Dumitru Orlov"]
@@ -12,6 +12,8 @@ rust-version = "1.95"
 [workspace.dependencies]
 mpv-sys = { path = "crates/mpv-sys" }
 player-core = { path = "crates/player-core" }
+online = { path = "crates/online" }
+casting = { path = "crates/casting" }
 libloading = "0.9.1"
 thiserror = "2"
 log = "0.4"

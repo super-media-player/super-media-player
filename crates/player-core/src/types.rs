@@ -21,6 +21,8 @@ pub struct Track {
     pub selected: bool,
     pub default: bool,
     pub external: bool,
+    /// The file it was added from, when that is not the one that plays.
+    pub external_file: Option<String>,
     /// Embedded cover art presented as a video track.
     pub albumart: bool,
     pub width: Option<i64>,
@@ -47,6 +49,7 @@ impl Track {
             selected: v.bool_field("selected"),
             default: v.bool_field("default"),
             external: v.bool_field("external"),
+            external_file: v.str_field("external-filename"),
             albumart: v.bool_field("albumart"),
             width: v.get("demux-w").and_then(Value::as_i64),
             height: v.get("demux-h").and_then(Value::as_i64),

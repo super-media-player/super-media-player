@@ -12,11 +12,9 @@
 
 use serde_json::Value;
 
-use crate::artist::{begin_lookup, http_get, lookup_failed};
-
 const API: &str = "https://sponsor.ajay.app/api/skipSegments";
 /// The answer covers a few hundred videos at most.
-const MAX_REPLY: u64 = 4 << 20;
+pub const MAX_REPLY: u64 = 4 << 20;
 /// Segments this close together are skipped in one go, seconds.
 const JOIN: f64 = 0.5;
 
@@ -152,26 +150,21 @@ fn hash_prefix(id: &str) -> String {
     format!("{:02x}{:02x}", h[0], h[1])
 }
 
-/// The segments marked in video `id`. Blocking. Err: couldn't ask (offline).
-pub fn fetch(id: &str) -> Result<Vec<Segment>, ()> {
+/// Where to ask about video `id`. "Not found" means that nothing is marked.
+pub fn address(id: &str) -> String {
     let names: Vec<String> = Kind::ALL
         .iter()
         .map(|(n, _)| format!("%22{n}%22"))
         .collect();
-    let url = format!(
+    format!(
         "{API}/{}?categories=%5B{}%5D&actionTypes=%5B%22skip%22%5D",
         hash_prefix(id),
         names.join(",")
-    );
-    begin_lookup();
-    match http_get(&url, MAX_REPLY) {
-        Some(body) => Ok(parse(&body, id)),
-        None if lookup_failed() => Err(()),
-        None => Ok(Vec::new()),
-    }
+    )
 }
 
-fn parse(body: &[u8], id: &str) -> Vec<Segment> {
+/// The segments marked in video `id`, from the answer.
+pub fn parse(body: &[u8], id: &str) -> Vec<Segment> {
     let Ok(json) = serde_json::from_slice::<Value>(body) else {
         return Vec::new();
     };
@@ -376,19 +369,5 @@ mod tests {
         assert_eq!(at(&s, 49.8), None);
         assert!(flowed(10.0, 10.25, 1.0) && flowed(10.0, 10.5, 2.0));
         assert!(!flowed(10.0, 10.0, 1.0) && !flowed(10.0, 14.0, 1.0) && !flowed(10.0, 9.0, 1.0));
-    }
-
-    /// Online: run with `--ignored`.
-    #[test]
-    #[ignore]
-    fn asks_sponsorblock() {
-        crate::tls::install();
-        assert!(
-            fetch("ByhVrrP1QkQ")
-                .unwrap()
-                .iter()
-                .any(|s| s.kind == Kind::Sponsor)
-        );
-        assert!(fetch("00000000000").unwrap().is_empty());
     }
 }

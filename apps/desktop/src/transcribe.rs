@@ -349,21 +349,7 @@ pub struct Line {
     pub text: String,
 }
 
-/// "00:01:02,500" or "01:02.500" → seconds.
-pub fn parse_time(s: &str) -> Option<f64> {
-    let s = s.trim().replace(',', ".");
-    let parts: Vec<&str> = s.split(':').collect();
-    let (h, m, sec) = match parts.as_slice() {
-        [h, m, s] => (
-            h.parse::<f64>().ok()?,
-            m.parse::<f64>().ok()?,
-            s.parse::<f64>().ok()?,
-        ),
-        [m, s] => (0.0, m.parse::<f64>().ok()?, s.parse::<f64>().ok()?),
-        _ => return None,
-    };
-    Some(h * 3600.0 + m * 60.0 + sec)
-}
+pub use casting::convert::{parse_time, strip_markup};
 
 /// Lines of an SRT or WebVTT file. Markup (`<i>`, `{\an8}`) is removed.
 pub fn parse_subtitles(text: &str) -> Vec<Line> {
@@ -386,20 +372,6 @@ pub fn parse_subtitles(text: &str) -> Vec<Line> {
         }
     }
     out
-}
-
-pub fn strip_markup(s: &str) -> String {
-    let mut out = String::new();
-    let mut depth = 0;
-    for c in s.chars() {
-        match c {
-            '<' | '{' => depth += 1,
-            '>' | '}' if depth > 0 => depth -= 1,
-            _ if depth == 0 => out.push(c),
-            _ => {}
-        }
-    }
-    out.trim().to_owned()
 }
 
 /// Lines containing every word of `query` (any case), at most `max`.

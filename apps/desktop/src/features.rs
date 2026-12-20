@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use online::sponsor;
 use player_core::Player;
 use slint::{ComponentHandle, ModelRc, VecModel};
 
 use crate::settings::Settings;
 use crate::{
     AppWindow, SeekMark, SignalStage, TranscriptLine, clip, enhance, intro, palette, party, remote,
-    signal, silence, sponsor, subsync, thumbs, transcribe,
+    signal, silence, subsync, thumbs, transcribe,
 };
 
 thread_local! {
@@ -426,7 +427,7 @@ fn sponsors(
         {
             let (weak, path) = (ui.as_weak(), path.to_owned());
             std::thread::spawn(move || {
-                let Ok(found) = sponsor::fetch(&id) else {
+                let Ok(found) = fetch_sponsors(&id) else {
                     log::info!("SponsorBlock couldn't be reached");
                     return;
                 };
@@ -497,6 +498,16 @@ fn sponsors(
         }
         Some(format!("Skip {}", now.kind.name()))
     })
+}
+
+/// The segments marked in video `id`. Blocking. Err: couldn't ask (offline).
+fn fetch_sponsors(id: &str) -> Result<Vec<sponsor::Segment>, ()> {
+    crate::artist::begin_lookup();
+    match crate::artist::http_get(&sponsor::address(id), sponsor::MAX_REPLY) {
+        Some(body) => Ok(sponsor::parse(&body, id)),
+        None if crate::artist::lookup_failed() => Err(()),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// The YouTube video that `path` is, or was downloaded from.

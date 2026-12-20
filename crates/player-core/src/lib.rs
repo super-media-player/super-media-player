@@ -140,6 +140,8 @@ pub enum LoadMode {
 pub enum Seek {
     /// Seconds from the start.
     Absolute(f64),
+    /// About there, at once: to the nearest keyframe.
+    Near(f64),
     /// Seconds relative to the current position.
     Relative(f64),
     /// Percent of the duration.
@@ -240,6 +242,18 @@ impl Player {
         self.inner.check(rc, || args.join(" "))
     }
 
+    /// Hand mpv a command without waiting for it. For threads that mpv itself
+    /// may be waiting for, like the one that draws.
+    pub fn command_async(&self, args: &[&str]) -> Result<()> {
+        let owned: Vec<CString> = args.iter().map(|a| cstring(a)).collect::<Result<_>>()?;
+        let mut ptrs: Vec<*const std::ffi::c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        // mpv copies the arguments before this returns.
+        let rc =
+            unsafe { (self.inner.api.mpv_command_async)(self.inner.handle, 0, ptrs.as_mut_ptr()) };
+        self.inner.check(rc, || args.join(" "))
+    }
+
     /// Run an mpv command and return its result (e.g. `screenshot-raw`).
     pub fn command_ret(&self, args: &[&str]) -> Result<Value> {
         let owned: Vec<CString> = args.iter().map(|a| cstring(a)).collect::<Result<_>>()?;
@@ -267,6 +281,17 @@ impl Player {
             LoadMode::AppendPlay => "append-play",
         };
         self.command(&["loadfile", path_or_url, flag])
+    }
+
+    /// [`load`](Self::load) for several, given as the text of an M3U file: the
+    /// playlist shows the titles in it before anything was played.
+    pub fn load_m3u(&self, m3u: &str, mode: LoadMode) -> Result<()> {
+        let flag = match mode {
+            LoadMode::Replace => "replace",
+            LoadMode::Append => "append",
+            LoadMode::AppendPlay => "append-play",
+        };
+        self.command(&["loadlist", &format!("memory://{m3u}"), flag])
     }
 
     /// [`load`](Self::load) with options for this file only
@@ -300,6 +325,7 @@ impl Player {
     pub fn seek(&self, seek: Seek) -> Result<()> {
         match seek {
             Seek::Absolute(s) => self.command(&["seek", &s.to_string(), "absolute"]),
+            Seek::Near(s) => self.command(&["seek", &s.to_string(), "absolute+keyframes"]),
             Seek::Relative(s) => self.command(&["seek", &s.to_string(), "relative"]),
             Seek::Percent(p) => self.command(&["seek", &p.to_string(), "absolute-percent"]),
         }

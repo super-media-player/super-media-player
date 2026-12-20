@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 use std::time::Duration;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 use player_core::{LoadMode, Player, PlayerConfig, PlayerEvent};
 
 use super::discovery::Kind;
@@ -67,6 +67,15 @@ impl SubTrack {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct OpenFile(pub Arc<std::fs::File>);
+
+impl PartialEq for OpenFile {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Source {
     pub path: String,
@@ -83,6 +92,11 @@ pub struct Source {
     pub audio: Option<AudioTrack>,
     pub sub: Option<SubTrack>,
     pub sub_delay: f64,
+    /// The file itself, where it has no path: `path` is then a link to it on
+    /// our own server, for FFmpeg.
+    pub file: Option<OpenFile>,
+    /// What the web server wants to be sent.
+    pub headers: Vec<(String, String)>,
     /// mpv options a web site needs (yt-dlp and the quality chosen).
     pub site: Vec<(String, String)>,
 }
@@ -387,7 +401,7 @@ pub fn plan(
         }
         let mime = mime.or_else(|| src.mimes().first().map(|m| (*m).to_owned()));
         return mime
-            .map(direct)
+            .map(Plan::as_it_is)
             .ok_or_else(|| "This can't be sent as it is: choose Automatic.".into());
     }
     if whole
@@ -397,7 +411,7 @@ pub fn plan(
         && !burn
         && let Some(m) = mime
     {
-        return Ok(direct(m));
+        return Ok(Plan::as_it_is(m));
     }
 
     // Converted.
@@ -468,16 +482,19 @@ pub fn plan(
     })
 }
 
-fn direct(mime: String) -> Plan {
-    Plan {
-        direct: true,
-        mime,
-        video: VideoOut::Copy,
-        audio: AudioOut::Copy,
-        container: Container::Mp4,
-        burn: false,
-        small: false,
-        mpv: false,
+impl Plan {
+    /// Sent untouched, as this content type.
+    pub fn as_it_is(mime: String) -> Self {
+        Self {
+            direct: true,
+            mime,
+            video: VideoOut::Copy,
+            audio: AudioOut::Copy,
+            container: Container::Mp4,
+            burn: false,
+            small: false,
+            mpv: false,
+        }
     }
 }
 
@@ -497,8 +514,33 @@ pub struct Job {
     pub start: f64,
 }
 
+/// The app's own FFmpeg programs, where it brings them along.
+#[derive(Debug)]
+pub struct Tools {
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
+    /// Trusted certificates: its FFmpeg knows of none.
+    pub certificates: Option<PathBuf>,
+}
+
+static TOOLS: std::sync::OnceLock<Tools> = std::sync::OnceLock::new();
+
+/// Use these instead of installed ones. They are built for Android: H.264
+/// comes from the phone's video chip.
+pub fn set_tools(tools: Tools) {
+    let _ = TOOLS.set(tools);
+}
+
 /// A program of FFmpeg's, where one is installed.
 pub fn program(name: &str) -> Option<PathBuf> {
+    if let Some(t) = TOOLS.get() {
+        let program = if name == "ffprobe" {
+            &t.ffprobe
+        } else {
+            &t.ffmpeg
+        };
+        return Some(program.clone());
+    }
     let dirs = std::env::var_os("PATH")?;
     let exe = if cfg!(windows) {
         format!("{name}.exe")
@@ -519,6 +561,31 @@ fn input(path: &str) -> String {
     }
 }
 
+/// Options for FFmpeg to open `path`, which come before it.
+fn input_options(src: &Source, path: &str) -> Vec<String> {
+    let mut a = Vec::new();
+    if !path.starts_with("http") {
+        return a;
+    }
+    if path.starts_with("https")
+        && let Some(f) = TOOLS.get().and_then(|t| t.certificates.as_ref())
+    {
+        a.extend(["-tls_verify".into(), "1".into()]);
+        a.extend(["-ca_file".into(), f.to_string_lossy().into_owned()]);
+    }
+    // YouTube's servers send one long answer about as slowly as it plays, and
+    // parts of it ten times faster. (Older FFmpegs can't ask for parts.)
+    let host = path.split('/').nth(2).unwrap_or_default();
+    if TOOLS.get().is_some() && host.ends_with(".googlevideo.com") {
+        a.extend(["-request_size".into(), (10 << 20).to_string()]);
+    }
+    if src.file.is_none() && !src.headers.is_empty() {
+        let lines = src.headers.iter().map(|(n, v)| format!("{n}: {v}\r\n"));
+        a.extend(["-headers".into(), lines.collect()]);
+    }
+    a
+}
+
 fn run_text(cmd: &mut Command) -> Option<String> {
     let out = cmd
         .stdin(Stdio::null())
@@ -536,11 +603,16 @@ pub fn keyframe_near(src: &Source, start: f64, from: f64) -> Option<f64> {
     if start <= 0.0 {
         return Some(0.0);
     }
+    // Read so many seconds on. Over the internet that takes a while, and the
+    // keyframe before `start` comes along anyway.
+    let far = src.path.starts_with("http") && src.file.is_none();
+    let on = if far { 5 } else { 12 };
     let text = run_text(
-        crate::process::command(program("ffprobe")?)
+        crate::command(program("ffprobe")?)
             .args(["-v", "error", "-select_streams", "v:0", "-read_intervals"])
-            .arg(format!("{start:.3}%+12"))
+            .arg(format!("{start:.3}%+{on}"))
             .args(["-show_entries", "packet=pts_time,flags", "-of", "csv=p=0"])
+            .args(input_options(src, &src.path))
             .arg(input(&src.path)),
     )?;
     let keys: Vec<f64> = text
@@ -580,7 +652,10 @@ fn video_filter(src: &Source, small: bool) -> String {
     f += &format!(
         "scale=w='min({w},iw)':h='min({h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
     );
-    if hdr {
+    if hdr && TOOLS.get().is_some() {
+        // (Its FFmpeg has no zscale, but a scale that knows about brightness.)
+        f += ",scale=out_transfer=bt709:out_primaries=bt709:out_color_matrix=bt709:out_range=tv:intent=perceptual";
+    } else if hdr {
         f += ",zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv";
     }
     f + ",format=yuv420p"
@@ -607,6 +682,9 @@ fn ffmpeg_args(job: &Job) -> Vec<String> {
                 add(&["-noaccurate_seek"]);
             }
             add(&["-ss", &seek]);
+        }
+        for o in input_options(src, path) {
+            add(&[&o]);
         }
         add(&["-i", &input(path)]);
     };
@@ -639,6 +717,15 @@ fn ffmpeg_args(job: &Job) -> Vec<String> {
                 add(&["-tag:v", "hvc1"]);
             }
         }
+        VideoOut::H264 if TOOLS.get().is_some() => {
+            let rate = if plan.small { "4M" } else { "8M" };
+            add(&["-c:v", "h264_mediacodec", "-b:v", rate, "-g", "60"]);
+            // Otherwise FFmpeg sends the chip a frame to try it out, for the
+            // MP4 header, and then often takes the end of that for the end of
+            // the film: no picture, and no error.
+            add(&["-ndk_async", "1"]);
+            add(&["-vf", &video_filter(src, plan.small)]);
+        }
         VideoOut::H264 => {
             add(&[
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-maxrate", "14M",
@@ -657,7 +744,14 @@ fn ffmpeg_args(job: &Job) -> Vec<String> {
     let rate = src.audio.as_ref().map_or(0, |x| x.rate);
     match plan.audio {
         AudioOut::None => add(&["-an"]),
-        AudioOut::Copy => add(&["-c:a", "copy"]),
+        AudioOut::Copy => {
+            add(&["-c:a", "copy"]);
+            // AAC is wrapped differently in TS and web streams than in MP4.
+            // (FFmpeg doesn't do this by itself for an MP4 sent in pieces.)
+            if plan.container == Container::Mp4 {
+                add(&["-bsf:a", "aac_adtstoasc"]);
+            }
+        }
         AudioOut::Aac => add(&["-c:a", "aac", "-b:a", "256k", "-ac", "2", "-ar", "48000"]),
         AudioOut::Ac3 => add(&["-c:a", "ac3", "-b:a", "448k", "-ac", "6", "-ar", "48000"]),
         AudioOut::Mp3 => {
@@ -684,12 +778,17 @@ fn ffmpeg_args(job: &Job) -> Vec<String> {
         "make_zero",
     ]);
     match plan.container {
-        Container::Mp4 => add(&[
-            "-movflags",
-            "frag_keyframe+empty_moov+default_base_moof",
-            "-f",
-            "mp4",
-        ]),
+        Container::Mp4 => {
+            // (The chip tells what belongs in the header with its first frame.)
+            let late = plan.video == VideoOut::H264 && TOOLS.get().is_some();
+            let header = if late { "delay_moov" } else { "empty_moov" };
+            add(&[
+                "-movflags",
+                &format!("frag_keyframe+{header}+default_base_moof"),
+                "-f",
+                "mp4",
+            ]);
+        }
         Container::Ts => add(&["-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts"]),
         Container::Mp3 => add(&["-f", "mp3"]),
         Container::Flac => add(&["-f", "flac"]),
@@ -699,7 +798,7 @@ fn ffmpeg_args(job: &Job) -> Vec<String> {
 }
 
 /// mpv options for encoding into file descriptor `fd`.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn mpv_options(job: &Job, fd: i32) -> Vec<(String, String)> {
     let (src, plan) = (&job.source, &job.plan);
     let mut o: Vec<(&str, String)> = vec![
@@ -813,7 +912,7 @@ impl Encoder {
 
     fn ffmpeg(job: &Job) -> Result<Self, String> {
         let exe = program("ffmpeg").ok_or("FFmpeg isn't installed")?;
-        let mut child = crate::process::command(exe)
+        let mut child = crate::command(exe)
             .args(ffmpeg_args(job))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -838,7 +937,8 @@ impl Encoder {
         })
     }
 
-    #[cfg(unix)]
+    // Android's mpv brings no encoders.
+    #[cfg(all(unix, not(target_os = "android")))]
     fn mpv(job: &Job) -> Result<Self, String> {
         use std::os::fd::AsRawFd;
         // A socket rather than a pipe: reads from it can time out.
@@ -908,7 +1008,7 @@ impl Encoder {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, not(target_os = "android"))))]
     fn mpv(_: &Job) -> Result<Self, String> {
         Err("Converting this needs the FFmpeg program".into())
     }
@@ -934,6 +1034,36 @@ impl Drop for Encoder {
 
 // ---- subtitles ----
 
+/// "00:01:02,500" or "01:02.500" → seconds.
+pub fn parse_time(s: &str) -> Option<f64> {
+    let s = s.trim().replace(',', ".");
+    let parts: Vec<&str> = s.split(':').collect();
+    let (h, m, sec) = match parts.as_slice() {
+        [h, m, s] => (
+            h.parse::<f64>().ok()?,
+            m.parse::<f64>().ok()?,
+            s.parse::<f64>().ok()?,
+        ),
+        [m, s] => (0.0, m.parse::<f64>().ok()?, s.parse::<f64>().ok()?),
+        _ => return None,
+    };
+    Some(h * 3600.0 + m * 60.0 + sec)
+}
+
+pub fn strip_markup(s: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    for c in s.chars() {
+        match c {
+            '<' | '{' => depth += 1,
+            '>' | '}' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out.trim().to_owned()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cue {
     pub start: f64,
@@ -957,16 +1087,10 @@ pub fn parse_cues(text: &str) -> Vec<Cue> {
             continue;
         };
         let b = b.split_whitespace().next().unwrap_or("");
-        let (Some(start), Some(end)) = (
-            crate::transcribe::parse_time(a),
-            crate::transcribe::parse_time(b),
-        ) else {
+        let (Some(start), Some(end)) = (parse_time(a), parse_time(b)) else {
             continue;
         };
-        let words: Vec<String> = lines
-            .map(crate::transcribe::strip_markup)
-            .filter(|l| !l.is_empty())
-            .collect();
+        let words: Vec<String> = lines.map(strip_markup).filter(|l| !l.is_empty()).collect();
         if !words.is_empty() && end > start {
             out.push(Cue {
                 start,
@@ -1027,18 +1151,10 @@ pub fn read_cues(src: &Source) -> Vec<Cue> {
         (None, Some(i)) => (src.path.as_str(), format!("0:{i}")),
         _ => return Vec::new(),
     };
-    let text = run_text(crate::process::command(exe).args([
-        "-v",
-        "error",
-        "-nostdin",
-        "-i",
-        &input(file),
-        "-map",
-        &map,
-        "-f",
-        "srt",
-        "pipe:1",
-    ]));
+    let mut cmd = crate::command(exe);
+    cmd.args(["-v", "error", "-nostdin"]);
+    cmd.args(input_options(src, file));
+    let text = run_text(cmd.args(["-i", &input(file), "-map", &map, "-f", "srt", "pipe:1"]));
     text.map(|t| parse_cues(&t)).unwrap_or_default()
 }
 
@@ -1320,7 +1436,7 @@ mod tests {
         let f = dir.join("film.mkv");
         let srt = dir.join("film.srt");
         std::fs::write(&srt, "1\n00:00:02,000 --> 00:00:04,000\nHello\n").ok()?;
-        let ok = crate::process::command(program("ffmpeg")?)
+        let ok = crate::command(program("ffmpeg")?)
             .args([
                 "-v",
                 "error",
@@ -1379,7 +1495,7 @@ mod tests {
         let f = dir.join(name);
         std::fs::write(&f, data).unwrap();
         // Decode all of it too: no errors.
-        let out = crate::process::command(program("ffmpeg").unwrap())
+        let out = crate::command(program("ffmpeg").unwrap())
             .args([
                 "-v",
                 "error",
@@ -1397,7 +1513,7 @@ mod tests {
             "{name}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        run_text(crate::process::command(program("ffprobe").unwrap()).args([
+        run_text(crate::command(program("ffprobe").unwrap()).args([
             "-v",
             "error",
             "-show_entries",
@@ -1496,6 +1612,37 @@ mod tests {
                 "{name}: {secs}"
             );
         }
+
+        // Sound that is wrapped for TS, as in web streams, goes into an MP4.
+        let ts = dir.join("aac.ts");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(dir.join("encode.mp4"))
+            .args(["-c", "copy"])
+            .arg(&ts)
+            .status();
+        assert!(made.unwrap().success());
+        let mut source = Source {
+            path: ts.to_string_lossy().into_owned(),
+            format: "mpegts".into(),
+            ..src.clone()
+        };
+        source.video.as_mut().unwrap().index = None;
+        let audio = source.audio.as_mut().unwrap();
+        (audio.index, audio.codec) = (None, "aac".into());
+        let plan = auto(&source, &CC, 0);
+        assert!(!plan.direct && plan.audio == AudioOut::Copy, "{plan:?}");
+        let mut data = Vec::new();
+        let mut enc = Encoder::start(&Job {
+            source,
+            plan,
+            start: 0.0,
+        })
+        .unwrap();
+        enc.read_to_end(&mut data).unwrap();
+        let got = probe(&data, &dir, "from-ts.mp4");
+        println!("from-ts.mp4: {got}");
+        assert!(got.contains("aac") && got.contains(" 14."), "{got}");
         // Called off in the middle: it ends at once.
         for mpv in [false, true] {
             let mut plan = auto(&src, &CC, 2);
