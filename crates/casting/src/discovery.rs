@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
-use crate::network;
+use crate::net;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -114,7 +114,7 @@ pub fn at_address(text: &str) -> Result<Device, String> {
 fn renderers(wait: Duration, only: Option<Ipv4Addr>, found: &(impl Fn(Device) + Sync)) {
     let seen = std::sync::Mutex::new(Vec::<String>::new());
     std::thread::scope(|s| {
-        network::ssdp(
+        net::ssdp(
             "urn:schemas-upnp-org:device:MediaRenderer:1",
             wait,
             only,
@@ -139,7 +139,7 @@ fn renderers(wait: Duration, only: Option<Ipv4Addr>, found: &(impl Fn(Device) + 
 }
 
 fn describe(location: &str) -> Result<Device, String> {
-    let xml = network::get_text(location)?;
+    let xml = net::get_text(location)?;
     parse_renderer(&xml, location)
         .ok_or_else(|| "it can't be told to play (no AVTransport service)".into())
 }
@@ -189,9 +189,9 @@ pub fn parse_renderer(xml: &str, location: &str) -> Option<Device> {
                 })
         })?;
         Some((
-            network::join_url(&base, &text(n, "controlURL")?),
+            net::join_url(&base, &text(n, "controlURL")?),
             text(n, "serviceType")?,
-            text(n, "SCPDURL").map(|u| network::join_url(&base, &u)),
+            text(n, "SCPDURL").map(|u| net::join_url(&base, &u)),
         ))
     };
     let (transport, transport_type, _) = service(":AVTransport:")?;
@@ -374,7 +374,7 @@ impl Answers {
 fn chromecasts(wait: Duration, found: &(impl Fn(Device) + Sync)) {
     // Bound to our own address, the packet leaves through that network
     // (and not through a VPN or a container bridge).
-    let local = crate::remote::lan_ip()
+    let local = crate::net::lan_ip()
         .filter(IpAddr::is_ipv4)
         .unwrap_or(Ipv4Addr::UNSPECIFIED.into());
     let Ok(sock) = UdpSocket::bind((local, 0)).or_else(|_| UdpSocket::bind("0.0.0.0:0")) else {

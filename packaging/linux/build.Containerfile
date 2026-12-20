@@ -12,7 +12,9 @@
 #   the Windows cross-build: clang/lld 14, the x86_64-pc-windows-msvc Rust
 #   target and cargo-xwin (which downloads Microsoft's CRT and Windows SDK
 #   into $HOME/.cache/cargo-xwin on first use), NSIS for the installer and
-#   7-Zip for unpacking the Windows libmpv.
+#   7-Zip for unpacking the Windows libmpv;
+#   the Android app: Java, gperf and Rust's Android targets. Google's SDK is too
+#   big for here: scripts/fetch-android-sdk.sh puts it into .devlibs.
 #
 # The source is mounted at /src; nothing of it is baked in.
 FROM docker.io/library/ubuntu:22.04
@@ -51,6 +53,10 @@ RUN echo "packages as of ${REFRESH}" && apt-get update && apt-get upgrade -y \
       clang lld llvm nsis p7zip-full librsvg2-bin zip \
  && rm -rf /var/lib/apt/lists/*
 
+# For the Android app.
+RUN apt-get update && apt-get install -y --no-install-recommends openjdk-21-jdk-headless gperf \
+ && rm -rf /var/lib/apt/lists/*
+
 RUN pip3 install --no-cache-dir "meson==${MESON_VERSION}" && meson --version
 
 # The AppImage tool is an AppImage itself; containers have no FUSE.
@@ -65,6 +71,7 @@ RUN curl -fsSLo /usr/local/bin/appimagetool "${APPIMAGETOOL_URL}" \
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" \
       --target x86_64-pc-windows-msvc \
+      --target aarch64-linux-android --target x86_64-linux-android \
  && cargo install --locked cargo-xwin --version "${CARGO_XWIN_VERSION}" \
  && rm -rf /opt/cargo/registry /opt/cargo/git \
  && chmod -R a+rwX /opt/rustup /opt/cargo && rustc --version

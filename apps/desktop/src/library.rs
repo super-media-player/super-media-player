@@ -19,30 +19,17 @@ use serde_json::Value;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{AppWindow, LibraryRow, network, settings};
+pub use online::name_from_url;
+use online::{Station, enc};
 
 const AGENT: &str = concat!("SuperMediaPlayer/", env!("CARGO_PKG_VERSION"));
 /// Saved link groups, as the Saved tab shows them.
 pub const GROUPS: [&str; 3] = ["radio", "audio", "video"];
-/// radio-browser.info mirrors, tried in turn.
-const RADIO_SERVERS: [&str; 3] = [
-    "https://de1.api.radio-browser.info",
-    "https://nl1.api.radio-browser.info",
-    "https://at1.api.radio-browser.info",
-];
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
     pub group: String,
     pub name: String,
     pub url: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Station {
-    pub uuid: String,
-    pub name: String,
-    pub url: String,
-    pub detail: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -110,22 +97,6 @@ fn save_links(list: &[Link]) {
     let _ = std::fs::write(f, text);
 }
 
-/// "kissfm.chisinau" from "https://live.kissfm.ro/kissfm.chisinau".
-pub fn name_from_url(url: &str) -> String {
-    let rest = url.split_once("://").map_or(url, |x| x.1);
-    let rest = rest
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(rest)
-        .trim_end_matches('/');
-    let last = rest.rsplit('/').next().unwrap_or(rest);
-    if last.is_empty() {
-        rest.to_owned()
-    } else {
-        last.to_owned()
-    }
-}
-
 /// What a URL most likely is, for the group to save it in.
 pub fn guess_group(url: &str, has_video: bool) -> &'static str {
     let u = url.to_lowercase();
@@ -157,7 +128,7 @@ pub fn guess_group(url: &str, has_video: bool) -> &'static str {
 
 // ---- radio-browser.info ----
 
-fn get_json(url: &str) -> Result<Value, String> {
+fn get_text(url: &str) -> Result<String, String> {
     let mut resp = ureq::get(url)
         .header("User-Agent", AGENT)
         .config()
@@ -165,103 +136,20 @@ fn get_json(url: &str) -> Result<Value, String> {
         .build()
         .call()
         .map_err(|e| e.to_string())?;
-    let body = resp
-        .body_mut()
+    resp.body_mut()
         .with_config()
         .limit(32 * 1024 * 1024)
         .read_to_string()
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(&body).map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())
 }
 
-fn enc(s: &str) -> String {
-    let mut o = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                o.push(b as char)
-            }
-            _ => o.push_str(&format!("%{b:02X}")),
-        }
-    }
-    o
+fn get_json(url: &str) -> Result<Value, String> {
+    serde_json::from_str(&get_text(url)?).map_err(|e| e.to_string())
 }
 
-/// Stations by name (and / or genre tag) in a country ("MD", "" for all),
-/// most popular first.
-pub fn search_stations(text: &str, country: &str) -> Result<Vec<Station>, String> {
-    let mut q = String::from("hidebroken=true&order=clickcount&reverse=true&limit=200");
-    let text = text.trim();
-    if !text.is_empty() {
-        q += &format!("&name={}", enc(text));
-    }
-    let cc = country.trim().to_uppercase();
-    if cc.len() == 2 {
-        q += &format!("&countrycode={cc}");
-    }
-    let mut last = String::new();
-    for server in RADIO_SERVERS {
-        match get_json(&format!("{server}/json/stations/search?{q}")) {
-            Ok(v) => {
-                let mut list = stations_of(&v);
-                // Nothing by name: the words may be a genre ("jazz").
-                if list.is_empty() && !text.is_empty() {
-                    let q2 = q.replace(
-                        &format!("&name={}", enc(text)),
-                        &format!("&tag={}", enc(&text.to_lowercase())),
-                    );
-                    if let Ok(v) = get_json(&format!("{server}/json/stations/search?{q2}")) {
-                        list = stations_of(&v);
-                    }
-                }
-                return Ok(list);
-            }
-            Err(e) => last = e,
-        }
-    }
-    Err(format!("The radio directory couldn't be reached ({last})"))
-}
-
-pub fn stations_of(v: &Value) -> Vec<Station> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|s| {
-                    let url = s["url_resolved"]
-                        .as_str()
-                        .filter(|u| !u.is_empty())
-                        .or(s["url"].as_str())?
-                        .to_owned();
-                    let name = s["name"].as_str()?.trim().to_owned();
-                    let mut d = Vec::new();
-                    if let Some(c) = s["country"].as_str().filter(|c| !c.is_empty()) {
-                        d.push(c.to_owned());
-                    }
-                    let tags: Vec<&str> = s["tags"]
-                        .as_str()
-                        .unwrap_or("")
-                        .split(',')
-                        .filter(|t| !t.is_empty())
-                        .take(3)
-                        .collect();
-                    if !tags.is_empty() {
-                        d.push(tags.join(", "));
-                    }
-                    match (s["codec"].as_str(), s["bitrate"].as_i64()) {
-                        (Some(c), Some(b)) if b > 0 => d.push(format!("{c} {b} kbit/s")),
-                        (Some(c), _) if !c.is_empty() => d.push(c.to_owned()),
-                        _ => {}
-                    }
-                    Some(Station {
-                        uuid: s["stationuuid"].as_str().unwrap_or("").to_owned(),
-                        name,
-                        url,
-                        detail: d.join(" · "),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// Stations by name or genre in a country ("MD", "" for all).
+fn search_stations(text: &str, country: &str) -> Result<Vec<Station>, String> {
+    online::search_stations(text, country, get_text)
 }
 
 /// Tell the directory a station was played (it ranks stations by this;
@@ -271,7 +159,7 @@ fn count_click(uuid: String) {
         return;
     }
     std::thread::spawn(move || {
-        let _ = get_json(&format!("{}/json/url/{uuid}", RADIO_SERVERS[0]));
+        let _ = get_text(&online::played_url(&uuid));
     });
 }
 
@@ -1196,12 +1084,6 @@ mod tests {
     #[test]
     fn link_names_and_groups() {
         assert_eq!(
-            name_from_url("https://live.kissfm.ro/kissfm.chisinau"),
-            "kissfm.chisinau"
-        );
-        assert_eq!(name_from_url("https://radio.example/stream/?x=1"), "stream");
-        assert_eq!(name_from_url("http://host:8000/"), "host:8000");
-        assert_eq!(
             guess_group("https://www.youtube.com/watch?v=x", false),
             "video"
         );
@@ -1222,16 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn stations_and_feeds() {
-        let v: Value = serde_json::from_str(
-            r#"[{"stationuuid":"u1","name":" Kiss FM Chișinău ","url":"http://a","url_resolved":"https://b",
-                 "country":"Moldova","tags":"pop,dance","codec":"AAC","bitrate":80}]"#,
-        )
-        .unwrap();
-        let s = stations_of(&v);
-        assert_eq!(s[0].url, "https://b");
-        assert_eq!(s[0].name, "Kiss FM Chișinău");
-        assert_eq!(s[0].detail, "Moldova · pop, dance · AAC 80 kbit/s");
+    fn feeds() {
         let feed = r#"<?xml version="1.0"?><rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
             <item><title>Ep 2</title><pubDate>Tue, 18 Nov 2026 10:00:00 GMT</pubDate><itunes:duration>3725</itunes:duration>
             <enclosure url="https://x/2.mp3" type="audio/mpeg"/></item>

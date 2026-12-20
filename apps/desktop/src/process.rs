@@ -5,22 +5,9 @@
 //! starts would flash its own console window. `command` asks Windows not
 //! to make one.
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// `Command::new(program)`, without a console window on Windows.
-pub fn command(program: impl AsRef<OsStr>) -> Command {
-    #[allow(unused_mut)]
-    let mut c = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
-    c
-}
+pub use casting::command;
 
 /// `path` in full. Elsewhere symlinks are resolved too; on Windows that
 /// would give the `\\?\C:\...` form, which people don't recognise and

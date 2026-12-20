@@ -4,10 +4,12 @@ renderer (SSDP + SOAP) on this computer. They speak the real protocols and
 really fetch and decode what they are told to play (with ffmpeg, in real
 time), so casting can be tried without a TV.
 
-    scripts/fake-cast-devices.py [--refuse TEXT] [--no-mkv]
+    scripts/fake-cast-devices.py [--refuse TEXT] [--no-mkv] [--busy SECONDS]
 
 --refuse TEXT: the Chromecast refuses content types containing TEXT.
 --no-mkv:      the DLNA renderer doesn't list Matroska.
+--busy N:      the DLNA renderer refuses (701) to play for N seconds after it got
+               a link, to seek for N after it began, and to pause what doesn't play.
 Only this computer's own searches are answered. Needs openssl and ffmpeg.
 """
 import argparse, html, http.server, json, re, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.request
@@ -15,6 +17,7 @@ import argparse, html, http.server, json, re, socket, ssl, struct, subprocess, s
 ap = argparse.ArgumentParser()
 ap.add_argument("--refuse", default="\0")
 ap.add_argument("--no-mkv", action="store_true")
+ap.add_argument("--busy", type=float, default=0)
 ap.add_argument("--cast-port", type=int, default=8109)
 ap.add_argument("--dlna-port", type=int, default=8110)
 ap.add_argument("--prefix", default="Fake ", help="before the devices' names")
@@ -41,6 +44,7 @@ class Play:
     def __init__(self, url, start, paused=False):
         self.url, self.pos, self.at, self.paused = url, start, time.time(), paused
         self.state, self.length = "LOADING", 0.0
+        self.began = time.time()
         self.proc = None
         self.run(start)
 
@@ -255,6 +259,7 @@ class Chromecast:
 
 class Renderer(http.server.BaseHTTPRequestHandler):
     uri, meta, play, volume, mute, ended = "", "", None, 20, 0, False
+    given = 0.0
 
     def log_message(self, *a):
         pass
@@ -282,10 +287,18 @@ class Renderer(http.server.BaseHTTPRequestHandler):
             log("dlna:", action, {n: arg(n)[:700] for n in ("CurrentURI", "CurrentURIMetaData", "Target", "DesiredVolume", "DesiredMute") if arg(n)})
         out = ""
         p = R.play
+        going = p and p.state != "IDLE" and not p.paused
+        if args.busy and (
+            (action == "Play" and time.time() - R.given < args.busy)
+            or (action == "Pause" and not going)
+            or (action == "Seek" and (not p or time.time() - p.began < args.busy))
+        ):
+            log("  refused, busy")
+            return self.reply('<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>701</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>', 500)
         if action == "SetAVTransportURI":
             R.uri, R.meta = arg("CurrentURI"), arg("CurrentURIMetaData")
             if p: p.stop()
-            R.play = None
+            R.play, R.given = None, time.time()
             # Like real TVs: look first, then open it again to play.
             q = urllib.request.Request(R.uri, method="HEAD", headers={"getcontentFeatures.dlna.org": "1", "getCaptionInfo.sec": "1"})
             with urllib.request.urlopen(q) as r:

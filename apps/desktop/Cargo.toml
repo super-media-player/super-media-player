@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 player-core.workspace = true
+online.workspace = true
+casting.workspace = true
 log.workspace = true
 slint = { version = "1.19.1", features = ["raw-window-handle-06", "unstable-winit-030"] }
 rfd = "0.18.0"

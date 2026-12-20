@@ -41,6 +41,7 @@ Pick the file for your computer:
 | **Linux, without administrator rights** | `…linux-x86_64.tar.gz` | unpack it and run `./install.sh` (`./install.sh --uninstall` removes it) |
 | **Windows 10 or 11** (64-bit) | `…windows-x64-setup.exe` | run it; or unpack the portable `…windows-x64.zip` anywhere |
 | **macOS 12 or newer** | `…macos-arm64.dmg` (Apple silicon) or `…macos-x86_64.dmg` (Intel) | drag the app to Applications; the first time, right-click it → Open |
+| **Android 8 or newer** (test version) | `…android-arm64-v8a.apk` | open it on the phone and allow your browser or file manager to install apps |
 
 The Windows and macOS versions aren't signed yet, so Windows may say *"Windows protected
 your PC"* (*More info → Run anyway*) and macOS asks before the first start. Audio CDs,

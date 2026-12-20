@@ -11,7 +11,7 @@
 //! by default and stops with the player.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -62,36 +62,7 @@ impl Drop for Server {
     }
 }
 
-/// 128 random bits as hex, from the system's random source.
-pub fn secret() -> String {
-    let mut b = [0u8; 16];
-    let ok = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut b))
-        .is_ok();
-    if !ok {
-        // No /dev/urandom (Windows): the std hasher's random keys.
-        use std::hash::{BuildHasher, Hasher};
-        for chunk in b.chunks_mut(8) {
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u128(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos(),
-            );
-            chunk.copy_from_slice(&h.finish().to_le_bytes());
-        }
-    }
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// This computer's address on the local network (no packet is sent: a UDP
-/// "connect" only picks the route).
-pub fn lan_ip() -> Option<std::net::IpAddr> {
-    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("192.0.2.1:80").ok()?;
-    Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
-}
+pub use casting::net::{lan_ip, secret};
 
 /// Start serving. `on_command` runs on a server thread.
 pub fn start(on_command: impl Fn(Command) + Send + Sync + 'static) -> Result<Server, String> {

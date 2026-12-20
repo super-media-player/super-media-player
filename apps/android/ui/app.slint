@@ -1,0 +1,1777 @@
+// The test app's only window: the phone's videos, or the one that plays with
+// controls to touch over it.
+import { ListView } from "std-widgets.slint";
+
+// A line of a menu.
+export struct MenuItem {
+    // 0 heading, 1 something to do, 2 one to choose, 3 more or less of
+    // something, 4 only text.
+    kind: int,
+    label: string,
+    // What it is set to now.
+    value: string,
+    selected: bool,
+}
+
+export struct VideoItem {
+    name: string,
+    details: string,
+    length: string,
+    // How much of it was watched, 0 to 1.
+    watched: float,
+    picture: image,
+}
+
+// A line of the Online and the Playlists screen.
+export struct OnlineItem {
+    // 0 heading, 1 station or link, 2 video, 3 playlist, 4 something to do.
+    kind: int,
+    name: string,
+    details: string,
+    saved: bool,
+    // Not on this phone.
+    missing: bool,
+}
+
+// A part of what plays, as fractions of its length.
+export struct Mark {
+    from: float,
+    to: float,
+}
+
+component Symbol inherits Path {
+    in property <length> size: 24px;
+    width: size;
+    height: size;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: white;
+}
+
+component RoundButton inherits Rectangle {
+    in property <string> symbol;
+    in property <bool> enabled: true;
+    in property <length> size: 56px;
+    in property <string> label;
+    in property <color> tint: white;
+    callback clicked;
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: area.pressed ? #ffffff40 : #00000066;
+    opacity: enabled ? 1 : 0.35;
+    accessible-role: button;
+    accessible-enabled: enabled;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    Symbol {
+        size: root.size * 0.5;
+        fill: root.tint;
+        commands: root.symbol;
+    }
+    area := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SeekBar inherits Rectangle {
+    in property <float> position;
+    in property <float> duration;
+    // Sponsors.
+    in property <[Mark]> marks;
+    // Where the finger is, while it drags.
+    property <float> target;
+    out property <bool> seeking: area.pressed;
+    out property <float> shown: seeking ? target : position;
+    callback seek(float);
+    callback touched;
+    property <float> part: duration > 0 ? clamp(shown / duration, 0, 1) : 0;
+    height: 48px;
+    accessible-role: slider;
+    accessible-label: "Position";
+    accessible-value: position;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: duration;
+
+    Rectangle {
+        height: 4px;
+        border-radius: 2px;
+        background: #ffffff55;
+        Rectangle {
+            x: 0;
+            width: parent.width * root.part;
+            border-radius: 2px;
+            background: #5c9dff;
+        }
+        for mark in root.marks: Rectangle {
+            x: parent.width * mark.from;
+            width: max(2px, parent.width * (mark.to - mark.from));
+            background: #f0b43c;
+        }
+    }
+    Rectangle {
+        width: area.pressed ? 22px : 16px;
+        height: self.width;
+        border-radius: self.width / 2;
+        x: (parent.width * root.part - self.width / 2);
+        background: #5c9dff;
+    }
+    area := TouchArea {
+        function aim() {
+            root.target = clamp(self.mouse-x / self.width, 0, 1) * root.duration;
+        }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                self.aim();
+                root.touched();
+            } else if (e.kind == PointerEventKind.up && root.duration > 0) {
+                root.seek(root.target);
+            }
+        }
+        moved => { self.aim(); }
+    }
+}
+
+component MenuLine inherits Rectangle {
+    in property <MenuItem> item;
+    private property <bool> live: item.kind == 1 || item.kind == 2;
+    callback clicked;
+    callback step(bool);
+    height: 50px;
+    background: area.pressed && live ? #ffffff20 : transparent;
+    accessible-role: button;
+    accessible-label: item.label;
+    accessible-description: item.value;
+    accessible-checkable: item.kind == 2;
+    accessible-checked: item.selected;
+    accessible-action-default => { root.clicked(); }
+    area := TouchArea {
+        enabled: root.live;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: root.item.kind == 3 ? 8px : 20px;
+        spacing: 14px;
+        if root.item.kind == 2: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                border-width: 2px;
+                border-color: root.item.selected ? #5c9dff : #8a92a8;
+                if root.item.selected: Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: #5c9dff;
+                }
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.item.label;
+            color: root.item.kind == 0 ? #a8b0c8 : white;
+            font-size: root.item.kind == 0 ? 13px : 15px;
+            font-weight: root.item.kind == 0 ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.item.kind == 3: RoundButton {
+            size: 44px;
+            y: 3px;
+            background: transparent;
+            label: root.item.label + ": less";
+            symbol: "M 5 11 H 19 V 13 H 5 Z";
+            clicked => { root.step(false); }
+        }
+        if root.item.value != "": Text {
+            max-width: root.width * 0.55;
+            min-width: root.item.kind == 3 ? 76px : 0px;
+            horizontal-alignment: root.item.kind == 3 ? center : right;
+            text: root.item.value;
+            color: #a8b0c8;
+            font-size: 14px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.item.kind == 3: RoundButton {
+            size: 44px;
+            y: 3px;
+            background: transparent;
+            label: root.item.label + ": more";
+            symbol: "M 19 13 H 13 V 19 H 11 V 13 H 5 V 11 H 11 V 5 H 13 V 11 H 19 Z";
+            clicked => { root.step(true); }
+        }
+    }
+}
+
+component BigButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> main: true;
+    callback clicked;
+    width: 220px;
+    height: 52px;
+    border-radius: 26px;
+    background: main ? (area.pressed ? #4a7fd6 : #5c9dff) : (area.pressed ? #ffffff30 : #ffffff18);
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    Text {
+        text: root.label;
+        color: root.main ? #07080f : white;
+        font-size: 16px;
+        font-weight: 600;
+    }
+    area := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// A folder's name, to show only its videos.
+component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    // It opens a list.
+    in property <bool> arrow;
+    callback clicked;
+    width: name.preferred-width + (arrow ? 48px : 28px);
+    height: 34px;
+    border-radius: 17px;
+    background: selected ? #5c9dff : (area.pressed ? #ffffff38 : #ffffff1c);
+    accessible-role: button;
+    accessible-label: label;
+    accessible-checkable: true;
+    accessible-checked: selected;
+    accessible-action-default => { root.clicked(); }
+    name := Text {
+        x: 14px;
+        text: root.label;
+        color: root.selected ? #07080f : white;
+        font-size: 14px;
+    }
+    if root.arrow: Symbol {
+        x: parent.width - 30px;
+        size: 20px;
+        commands: "M 7 10 L 12 15 L 17 10 Z";
+    }
+    area := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// A newer version of the app is out.
+component NewVersion inherits Rectangle {
+    in property <string> version;
+    callback get;
+    callback skip;
+    height: 52px;
+    border-radius: 12px;
+    background: #ffffff14;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 2px;
+        spacing: 8px;
+        Text {
+            horizontal-stretch: 1;
+            text: "Version " + root.version + " is out";
+            color: white;
+            font-size: 14px;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            Chip {
+                label: "Download";
+                clicked => { root.get(); }
+            }
+        }
+        RoundButton {
+            size: 48px;
+            label: "Don't show this again";
+            symbol: "M 19 6.4 L 17.6 5 L 12 10.6 L 6.4 5 L 5 6.4 L 10.6 12 L 5 17.6 L 6.4 19 L 12 13.4 L 17.6 19 L 19 17.6 L 13.4 12 Z";
+            clicked => { root.skip(); }
+        }
+    }
+}
+
+// Text to type, for a search.
+component SearchField inherits Rectangle {
+    in property <string> hint;
+    in property <bool> enabled: true;
+    // With the keyboard's unfinished word.
+    out property <string> shown: input.text + input.preedit-text;
+    out property <bool> typing: input.has-focus;
+    // The text, and the keyboard's unfinished word: it belongs at this byte.
+    callback typed(string, string, int);
+    callback accepted;
+    callback back;
+    public function start() {
+        input.focus();
+    }
+    public function set(text: string) {
+        input.text = text;
+        input.select-all();
+    }
+    public function clear() {
+        input.text = "";
+    }
+    TouchArea {
+        clicked => { input.focus(); }
+    }
+    if root.shown == "": Text {
+        x: 20px;
+        text: root.hint;
+        color: #a8b0c8;
+        font-size: 16px;
+    }
+    input := TextInput {
+        x: 20px;
+        width: parent.width - 40px;
+        height: 100%;
+        enabled: root.enabled;
+        color: white;
+        font-size: 16px;
+        single-line: true;
+        vertical-alignment: center;
+        accessible-role: text-input;
+        accessible-label: root.hint;
+        property <string> now: self.text + "\n" + self.preedit-text;
+        changed now => {
+            root.typed(self.text, self.preedit-text, self.cursor-position-byte-offset);
+        }
+        // Puts the keyboard away.
+        accepted => { root.accepted(); }
+        key-pressed(event) => {
+            if (event.text == Key.Back) {
+                root.back();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+// The menu of a line.
+component MoreButton inherits Rectangle {
+    callback clicked;
+    width: 44px;
+    background: area.pressed ? #ffffff20 : transparent;
+    accessible-role: button;
+    accessible-label: "More";
+    accessible-action-default => { root.clicked(); }
+    Symbol {
+        fill: #7d88ad;
+        commands: "M 12 8 C 13.1 8 14 7.1 14 6 C 14 4.9 13.1 4 12 4 C 10.9 4 10 4.9 10 6 C 10 7.1 10.9 8 12 8 Z M 12 10 C 10.9 10 10 10.9 10 12 C 10 13.1 10.9 14 12 14 C 13.1 14 14 13.1 14 12 C 14 10.9 13.1 10 12 10 Z M 12 16 C 10.9 16 10 16.9 10 18 C 10 19.1 10.9 20 12 20 C 13.1 20 14 19.1 14 18 C 14 16.9 13.1 16 12 16 Z";
+    }
+    area := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// A station, a link, a playlist or what is in one, or the heading of some.
+component OnlineRow inherits Rectangle {
+    in property <OnlineItem> item;
+    in property <length> left-space;
+    in property <length> right-space;
+    in property <bool> has-star: true;
+    private property <bool> thing: item.kind >= 1 && item.kind <= 3;
+    callback clicked;
+    callback star;
+    callback menu;
+    height: 64px;
+    background: area.pressed ? #ffffff18 : transparent;
+    accessible-role: button;
+    accessible-label: item.name;
+    accessible-description: item.details;
+    accessible-action-default => { root.clicked(); }
+    area := TouchArea {
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: root.left-space + 16px;
+        padding-right: root.right-space + 4px;
+        spacing: 14px;
+        if root.thing: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 44px;
+                height: 44px;
+                border-radius: 8px;
+                background: #1c2136;
+                Symbol {
+                    fill: #7d88ad;
+                    commands: root.item.kind == 1 ? "M 3.2 6.2 C 2.5 6.5 2 7.2 2 8 V 20 C 2 21.1 2.9 22 4 22 H 20 C 21.1 22 22 21.1 22 20 V 8 C 22 6.9 21.1 6 20 6 H 8.3 L 16.6 2.6 L 15.9 1 Z M 7 20 C 5.3 20 4 18.7 4 17 C 4 15.3 5.3 14 7 14 C 8.7 14 10 15.3 10 17 C 10 18.7 8.7 20 7 20 Z M 20 12 H 18 V 10 H 16 V 12 H 4 V 8 H 20 Z" : root.item.kind == 2 ? "M 8 5 V 19 L 19 12 Z" : "M 3 6 H 15 V 8 H 3 Z M 3 10 H 15 V 12 H 3 Z M 3 14 H 11 V 16 H 3 Z M 13 13 V 21 L 20 17 Z";
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            opacity: root.item.missing ? 0.5 : 1;
+            Text {
+                text: root.item.name;
+                color: root.item.kind == 0 ? #a8b0c8 : root.item.kind == 4 ? #5c9dff : white;
+                font-size: root.item.kind == 0 ? 14px : 15px;
+                font-weight: root.item.kind == 0 ? 600 : 400;
+                overflow: elide;
+            }
+            if root.item.details != "": Text {
+                text: root.item.details;
+                color: #a8b0c8;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+        if root.thing: HorizontalLayout {
+            if root.has-star: Rectangle {
+                width: 44px;
+                accessible-role: button;
+                accessible-label: root.item.saved ? "Take away from the saved ones" : "Save";
+                accessible-action-default => { root.star(); }
+                Symbol {
+                    fill: root.item.saved ? #5c9dff : #7d88ad;
+                    commands: root.item.saved ? "M 12 17.3 L 18.2 21 L 16.5 14 L 22 9.2 L 14.8 8.6 L 12 2 L 9.2 8.6 L 2 9.2 L 7.5 14 L 5.8 21 Z" : "M 22 9.2 L 14.8 8.6 L 12 2 L 9.2 8.6 L 2 9.2 L 7.5 14 L 5.8 21 L 12 17.3 L 18.2 21 L 16.5 14 Z M 12 15.4 L 8.2 17.7 L 9.2 13.4 L 5.9 10.5 L 10.3 10.1 L 12 6.1 L 13.7 10.1 L 18.1 10.5 L 14.8 13.4 L 15.8 17.7 Z";
+                }
+                TouchArea {
+                    clicked => { root.star(); }
+                }
+            }
+            MoreButton {
+                clicked => { root.menu(); }
+            }
+        }
+    }
+}
+
+component Tab inherits Rectangle {
+    in property <string> symbol;
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked;
+    accessible-role: tab;
+    accessible-label: label;
+    accessible-item-selected: selected;
+    accessible-action-default => { root.clicked(); }
+    VerticalLayout {
+        alignment: center;
+        spacing: 2px;
+        HorizontalLayout {
+            alignment: center;
+            Symbol {
+                fill: root.selected ? #5c9dff : #8a92a8;
+                commands: root.symbol;
+            }
+        }
+        Text {
+            text: root.label;
+            color: root.selected ? #5c9dff : #8a92a8;
+            font-size: 12px;
+            horizontal-alignment: center;
+        }
+    }
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+component VideoRow inherits Rectangle {
+    in property <VideoItem> video;
+    in property <length> left-space;
+    in property <length> right-space;
+    callback clicked;
+    callback menu;
+    height: 88px;
+    background: area.pressed ? #ffffff18 : transparent;
+    accessible-role: button;
+    accessible-label: video.name;
+    accessible-description: video.length;
+    accessible-action-default => { root.clicked(); }
+    area := TouchArea {
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: root.left-space + 16px;
+        padding-right: root.right-space + 4px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 14px;
+        Rectangle {
+            width: 128px;
+            border-radius: 8px;
+            background: #1c2136;
+            clip: true;
+            Symbol {
+                size: 28px;
+                fill: #4a5270;
+                commands: "M 8 5 V 19 L 19 12 Z";
+            }
+            Image {
+                width: 100%;
+                height: 100%;
+                source: root.video.picture;
+                image-fit: cover;
+            }
+            if root.video.length != "": Rectangle {
+                x: parent.width - self.width - 5px;
+                y: parent.height - self.height - (root.video.watched > 0 ? 8px : 5px);
+                width: length.preferred-width + 10px;
+                height: 18px;
+                border-radius: 4px;
+                background: #000000b8;
+                length := Text {
+                    text: root.video.length;
+                    color: white;
+                    font-size: 11px;
+                }
+            }
+            if root.video.watched > 0: Rectangle {
+                y: parent.height - self.height;
+                height: 4px;
+                background: #00000090;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * root.video.watched;
+                    background: #5c9dff;
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            Text {
+                text: root.video.name;
+                color: white;
+                wrap: word-wrap;
+                overflow: elide;
+                max-height: 40px;
+            }
+            Text {
+                text: root.video.details;
+                color: #a8b0c8;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+        MoreButton {
+            clicked => { root.menu(); }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Super Media Player";
+    background: black;
+    default-font-size: 15px;
+
+    in property <image> picture;
+    in property <string> video-title;
+    in property <string> error;
+    // Of the app, when a newer one is out.
+    in property <string> new-version;
+    // "+10 s" and the like, over the picture.
+    in property <string> message;
+    // The menu at the bottom: lines from Rust.
+    in property <bool> menu-open;
+    in property <string> menu-title;
+    in property <[MenuItem]> menu-items;
+    // Counts the pages shown: a new one starts at its top.
+    in property <int> menu-page;
+    // Has a field to find a line.
+    in property <bool> menu-search;
+    // Asks for a playlist's name.
+    out property <bool> naming;
+    private property <string> naming-title;
+    // Or for the address of a TV.
+    in property <bool> naming-address;
+    // The TV or speaker that was chosen, or empty.
+    in property <string> cast-name;
+    // What is open plays there, and how that goes.
+    in property <bool> casting;
+    in property <string> cast-state;
+    // "Skip sponsor", while one plays, and where they are.
+    in property <string> sponsor;
+    in property <[Mark]> marks;
+    // The start screen. Whether the app may see the phone's videos: no, only
+    // some, all.
+    in property <int> access;
+    // Android has answered what there is.
+    in property <bool> listed;
+    in property <[VideoItem]> videos;
+    in property <[string]> folders;
+    // Empty: all.
+    in property <string> folder;
+    out property <bool> searching;
+    // The start screen's parts: 0 the phone's videos, 1 the Online screen,
+    // 2 the playlists.
+    in-out property <int> tab;
+    in property <[OnlineItem]> online-rows;
+    // The stations' country.
+    in property <string> country;
+    // Empty: the list of all playlists is shown.
+    in property <string> playlist;
+    in property <[OnlineItem]> playlist-rows;
+    // What plays comes from the internet, and is live.
+    in property <bool> online;
+    in property <bool> live;
+    in property <bool> connecting;
+    in property <bool> station-saved;
+    in property <string> song;
+    in property <bool> has-picture: true;
+    // Until then the last file's picture is still there.
+    in property <bool> picture-ready;
+    // A swipe on the picture changes this now: brightness or volume, 0 to 1.
+    in property <bool> level-shown;
+    in property <bool> level-brightness;
+    in property <float> level;
+    // How much of the window's bottom the controls take.
+    out property <length> controls-height: root.bottom-space + 66px;
+    in-out property <float> position;
+    in property <float> duration;
+    in property <bool> loaded;
+    in property <bool> playing;
+    in property <bool> waiting;
+    in property <bool> controls: true;
+    // In a small window over other apps.
+    in property <bool> floating;
+    // In the video's folder.
+    in property <bool> has-next;
+    in property <bool> has-previous;
+    out property <bool> seeking: bar.seeking;
+
+    callback back;
+    callback open;
+    callback allow-videos;
+    // The row in the list.
+    callback open-video(int);
+    callback choose-folder(string);
+    callback menu-for-video(int);
+    callback open-menu;
+    callback close-menu;
+    callback menu-chosen(int);
+    callback menu-step(int, bool);
+    callback menu-find(string, string, int);
+    callback type-name(string, string, int);
+    callback name-done;
+    // Other words, or the search was opened or closed. The keyboard holds on to
+    // the word being typed: it belongs into the text at this place.
+    callback search(string, string, int);
+    callback show-online;
+    callback type-online(string, string, int);
+    callback open-online(int);
+    callback star-online(int);
+    callback menu-for-online(int);
+    callback choose-country;
+    callback get-new;
+    callback skip-new;
+    callback show-playlists;
+    // In the list: open it; in a playlist: play it.
+    callback open-playlist-row(int);
+    callback menu-for-playlist-row(int);
+    callback new-playlist;
+    callback play-playlist(bool);
+    callback share-playlist;
+    callback open-tracks;
+    callback open-cast;
+    callback skip-sponsor;
+    callback star-playing;
+    callback play-pause;
+    callback skip(bool);
+    callback next;
+    callback previous;
+    callback seek(float);
+    // Where the picture was tapped, as a fraction of the width.
+    callback tapped(float);
+    // A finger on the picture.
+    callback pressed(length, length);
+    callback moved(length, length);
+    // Not true: Android took it for a gesture of its own.
+    callback released(bool);
+    callback touched;
+    pure callback clock(float) -> string;
+
+    private property <length> message-y: root.height * (root.has-picture && !root.casting ? 0.22 : 0.66);
+    private property <length> top-space: root.safe-area-insets.top;
+    private property <length> bottom-space: root.safe-area-insets.bottom;
+    private property <length> left-space: root.safe-area-insets.left;
+    private property <length> right-space: root.safe-area-insets.right;
+
+    // The on-screen keyboard covers the bottom of the list.
+    private property <bool> keyboard: root.virtual-keyboard-size.height > root.bottom-space;
+    private property <length> list-bottom: root.keyboard ? root.virtual-keyboard-size.height : root.bottom-space + (root.cast-name == "" ? 60px : 108px);
+
+    public function ask-name(title: string, now: string) {
+        root.naming-title = title;
+        root.naming = true;
+        name-field.set(now);
+        name-field.start();
+    }
+    public function stop-naming() {
+        keys.focus();
+        root.naming = false;
+    }
+    public function leave-keyboard() {
+        keys.focus();
+    }
+    public function show-tab(which: int) {
+        keys.focus();
+        root.tab = which;
+    }
+
+    // Empty the field first.
+    public function leave-online() {
+        if (link.shown != "") {
+            root.clear-online();
+        } else {
+            keys.focus();
+            root.tab = 0;
+        }
+    }
+    function clear-online() {
+        keys.focus();
+        link.clear();
+    }
+
+    function start-searching() {
+        words.clear();
+        root.searching = true;
+        root.search("", "", 0);
+        words.start();
+    }
+    public function stop-searching() {
+        keys.focus();
+        words.clear();
+        root.searching = false;
+        root.search("", "", 0);
+    }
+
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Back) {
+                root.back();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    // The whole window: mpv puts the picture in the middle.
+    if root.loaded && root.has-picture && root.picture-ready: Image {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        source: root.picture;
+        image-fit: fill;
+    }
+
+    TouchArea {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.pressed(self.mouse-x, self.mouse-y);
+            } else if (e.kind == PointerEventKind.up) {
+                root.released(true);
+            } else if (e.kind == PointerEventKind.cancel) {
+                root.released(false);
+            }
+        }
+        moved => { root.moved(self.mouse-x, self.mouse-y); }
+        clicked => { root.tapped(self.mouse-x / self.width); }
+    }
+
+    // ---- nothing open: the phone's videos ----
+    // Not `if`: it keeps its place in the list while a video plays.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #07080f;
+        visible: !root.loaded && !root.floating && root.tab == 0;
+
+        Text {
+            x: root.left-space + 16px;
+            y: root.top-space + 8px;
+            visible: !root.searching;
+            width: parent.width - self.x - root.right-space - 132px;
+            height: 48px;
+            text: "Super Media Player";
+            color: white;
+            font-size: parent.width < 400px ? 16px : 20px;
+            font-weight: 700;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            x: root.left-space + 16px;
+            y: root.top-space + 8px;
+            width: parent.width - self.x - root.right-space - 72px;
+            height: 48px;
+            border-radius: 24px;
+            background: #ffffff1c;
+            visible: root.searching;
+            clip: true;
+            words := SearchField {
+                width: 100%;
+                height: 100%;
+                hint: "Name of the video";
+                enabled: root.searching;
+                typed(text, unfinished, place) => { root.search(text, unfinished, place); }
+                accepted => { keys.focus(); }
+                back => { root.back(); }
+            }
+        }
+        if root.searching: RoundButton {
+            x: parent.width - root.right-space - 64px;
+            y: root.top-space + 8px;
+            size: 48px;
+            label: "Close the search";
+            symbol: "M 19 6.4 L 17.6 5 L 12 10.6 L 6.4 5 L 5 6.4 L 10.6 12 L 5 17.6 L 6.4 19 L 12 13.4 L 17.6 19 L 19 17.6 L 13.4 12 Z";
+            clicked => { root.stop-searching(); }
+        }
+        if !root.searching && root.videos.length > 1: RoundButton {
+            x: parent.width - root.right-space - 120px;
+            y: root.top-space + 8px;
+            size: 48px;
+            label: "Search";
+            symbol: "M 15.5 14 H 14.7 L 14.4 13.7 C 15.4 12.6 16 11.1 16 9.5 C 16 5.9 13.1 3 9.5 3 C 5.9 3 3 5.9 3 9.5 C 3 13.1 5.9 16 9.5 16 C 11.1 16 12.6 15.4 13.7 14.4 L 14 14.7 V 15.5 L 19 20.5 L 20.5 19 Z M 9.5 14 C 7 14 5 12 5 9.5 C 5 7 7 5 9.5 5 C 12 5 14 7 14 9.5 C 14 12 12 14 9.5 14 Z";
+            clicked => { root.start-searching(); }
+        }
+        if !root.searching: RoundButton {
+            x: parent.width - root.right-space - 64px;
+            y: root.top-space + 8px;
+            size: 48px;
+            label: "Menu";
+            symbol: "M 12 8 C 13.1 8 14 7.1 14 6 C 14 4.9 13.1 4 12 4 C 10.9 4 10 4.9 10 6 C 10 7.1 10.9 8 12 8 Z M 12 10 C 10.9 10 10 10.9 10 12 C 10 13.1 10.9 14 12 14 C 13.1 14 14 13.1 14 12 C 14 10.9 13.1 10 12 10 Z M 12 16 C 10.9 16 10 16.9 10 18 C 10 19.1 10.9 20 12 20 C 13.1 20 14 19.1 14 18 C 14 16.9 13.1 16 12 16 Z";
+            clicked => { root.open-menu(); }
+        }
+
+        VerticalLayout {
+            y: root.top-space + 64px;
+            height: parent.height - self.y - root.list-bottom;
+            if root.new-version != "": HorizontalLayout {
+                padding-left: root.left-space + 16px;
+                padding-right: root.right-space + 16px;
+                padding-bottom: 10px;
+                NewVersion {
+                    version: root.new-version;
+                    get => { root.get-new(); }
+                    skip => { root.skip-new(); }
+                }
+            }
+            if root.error != "": HorizontalLayout {
+                padding-left: root.left-space + 16px;
+                padding-right: root.right-space + 16px;
+                padding-bottom: 10px;
+                Text {
+                    text: root.error;
+                    color: #ff9a9a;
+                    wrap: word-wrap;
+                }
+            }
+            if root.access == 1: HorizontalLayout {
+                padding-left: root.left-space + 16px;
+                padding-right: root.right-space + 16px;
+                padding-bottom: 10px;
+                spacing: 12px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Only the videos you chose are listed.";
+                    color: #a8b0c8;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+                Chip {
+                    label: "Change";
+                    clicked => { root.allow-videos(); }
+                }
+            }
+            if root.folders.length > 1 && !root.searching: Flickable {
+                height: 44px;
+                content-width: chips.preferred-width;
+                chips := HorizontalLayout {
+                    height: 34px;
+                    padding-left: root.left-space + 16px;
+                    padding-right: root.right-space + 16px;
+                    spacing: 8px;
+                    alignment: start;
+                    Chip {
+                        label: "All";
+                        selected: root.folder == "";
+                        clicked => { root.choose-folder(""); }
+                    }
+                    for name in root.folders: Chip {
+                        label: name;
+                        selected: root.folder == name;
+                        clicked => { root.choose-folder(name); }
+                    }
+                }
+            }
+            if root.searching && root.videos.length == 0: Text {
+                vertical-stretch: 1;
+                text: "No video has this in its name.";
+                color: #a8b0c8;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            if root.listed && root.videos.length == 0 && !root.searching: VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+                spacing: 14px;
+                padding-left: root.left-space + 32px;
+                padding-right: root.right-space + 32px;
+                padding-bottom: 64px;
+                Text {
+                    text: root.access == 0 ? "Let the app see the videos on this phone, and they are listed here. They stay on the phone." : "There are no videos here yet.";
+                    color: #a8b0c8;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 4px; }
+                if root.access == 0: HorizontalLayout {
+                    alignment: center;
+                    BigButton {
+                        label: "Show my videos";
+                        clicked => { root.allow-videos(); }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    BigButton {
+                        label: "Open a file";
+                        main: root.access > 0;
+                        clicked => { root.open(); }
+                    }
+                }
+            }
+            if root.videos.length > 0: ListView {
+                // Another folder or order: from the top.
+                property <string> shown: root.folder + "/" + words.shown;
+                changed shown => { self.content-y = 0; }
+                scrolled => {
+                    if (words.typing) {
+                        keys.focus();
+                    }
+                }
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                vertical-scrollbar-policy: always-off;
+                for video[i] in root.videos: VideoRow {
+                    video: video;
+                    left-space: root.left-space;
+                    right-space: root.right-space;
+                    clicked => {
+                        keys.focus();
+                        root.open-video(i);
+                    }
+                    menu => {
+                        keys.focus();
+                        root.menu-for-video(i);
+                    }
+                }
+            }
+        }
+    }
+    // ---- radio and links ----
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #07080f;
+        visible: !root.loaded && !root.floating && root.tab == 1;
+
+        Rectangle {
+            x: root.left-space + 16px;
+            y: root.top-space + 8px;
+            width: parent.width - self.x - root.right-space - 72px;
+            height: 48px;
+            border-radius: 24px;
+            background: #ffffff1c;
+            clip: true;
+            link := SearchField {
+                width: parent.width - 48px;
+                x: 0;
+                height: 100%;
+                hint: "Find a station, or paste a link";
+                enabled: root.tab == 1 && !root.loaded;
+                typed(text, unfinished, place) => { root.type-online(text, unfinished, place); }
+                accepted => { keys.focus(); }
+                back => { root.back(); }
+            }
+            if link.shown != "": RoundButton {
+                x: parent.width - 48px;
+                size: 48px;
+                label: "Empty the field";
+                background: transparent;
+                symbol: "M 19 6.4 L 17.6 5 L 12 10.6 L 6.4 5 L 5 6.4 L 10.6 12 L 5 17.6 L 6.4 19 L 12 13.4 L 17.6 19 L 19 17.6 L 13.4 12 Z";
+                clicked => {
+                    root.clear-online();
+                    link.start();
+                }
+            }
+        }
+        RoundButton {
+            x: parent.width - root.right-space - 64px;
+            y: root.top-space + 8px;
+            size: 48px;
+            label: "Menu";
+            symbol: "M 12 8 C 13.1 8 14 7.1 14 6 C 14 4.9 13.1 4 12 4 C 10.9 4 10 4.9 10 6 C 10 7.1 10.9 8 12 8 Z M 12 10 C 10.9 10 10 10.9 10 12 C 10 13.1 10.9 14 12 14 C 13.1 14 14 13.1 14 12 C 14 10.9 13.1 10 12 10 Z M 12 16 C 10.9 16 10 16.9 10 18 C 10 19.1 10.9 20 12 20 C 13.1 20 14 19.1 14 18 C 14 16.9 13.1 16 12 16 Z";
+            clicked => {
+                keys.focus();
+                root.open-menu();
+            }
+        }
+        VerticalLayout {
+            y: root.top-space + 64px;
+            height: parent.height - self.y - root.list-bottom;
+            HorizontalLayout {
+                height: 44px;
+                padding-top: 4px;
+                padding-bottom: 6px;
+                padding-left: root.left-space + 16px;
+                padding-right: root.right-space + 16px;
+                alignment: start;
+                Chip {
+                    label: "Country: " + root.country;
+                    arrow: true;
+                    clicked => {
+                        keys.focus();
+                        root.choose-country();
+                    }
+                }
+            }
+            if root.new-version != "": HorizontalLayout {
+                padding-left: root.left-space + 16px;
+                padding-right: root.right-space + 16px;
+                padding-bottom: 10px;
+                NewVersion {
+                    version: root.new-version;
+                    get => { root.get-new(); }
+                    skip => { root.skip-new(); }
+                }
+            }
+            if root.error != "": HorizontalLayout {
+                padding-left: root.left-space + 16px;
+                padding-right: root.right-space + 16px;
+                padding-top: 4px;
+                Text {
+                    text: root.error;
+                    color: #ff9a9a;
+                    wrap: word-wrap;
+                }
+            }
+            ListView {
+                property <string> shown: link.shown;
+                changed shown => { self.content-y = 0; }
+                scrolled => {
+                    if (link.typing) {
+                        keys.focus();
+                    }
+                }
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                vertical-scrollbar-policy: always-off;
+                for item[i] in root.online-rows: OnlineRow {
+                    item: item;
+                    left-space: root.left-space;
+                    right-space: root.right-space;
+                    clicked => {
+                        if (item.kind == 1) {
+                            keys.focus();
+                        }
+                        root.open-online(i);
+                    }
+                    star => { root.star-online(i); }
+                    menu => {
+                        keys.focus();
+                        root.menu-for-online(i);
+                    }
+                }
+            }
+        }
+    }
+    // ---- playlists ----
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #07080f;
+        visible: !root.loaded && !root.floating && root.tab == 2;
+
+        if root.playlist != "": RoundButton {
+            x: root.left-space + 8px;
+            y: root.top-space + 8px;
+            size: 48px;
+            background: transparent;
+            label: "All playlists";
+            symbol: "M 20 11 H 7.8 L 13.4 5.4 L 12 4 L 4 12 L 12 20 L 13.4 18.6 L 7.8 13 H 20 Z";
+            clicked => { root.back(); }
+        }
+        Text {
+            x: root.left-space + (root.playlist == "" ? 16px : 64px);
+            y: root.top-space + 8px;
+            width: parent.width - self.x - root.right-space - 132px;
+            height: 48px;
+            text: root.playlist == "" ? "Playlists" : root.playlist;
+            color: white;
+            font-size: 20px;
+            font-weight: 700;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        RoundButton {
+            x: parent.width - root.right-space - 120px;
+            y: root.top-space + 8px;
+            size: 48px;
+            label: root.playlist == "" ? "New playlist" : "Share this playlist";
+            symbol: root.playlist == "" ? "M 19 13 H 13 V 19 H 11 V 13 H 5 V 11 H 11 V 5 H 13 V 11 H 19 Z" : "M 18 16.1 C 17.2 16.1 16.5 16.4 16 16.9 L 8.9 12.7 C 9 12.5 9 12.2 9 12 C 9 11.8 9 11.5 8.9 11.3 L 16 7.2 C 16.5 7.7 17.2 8 18 8 C 19.7 8 21 6.7 21 5 C 21 3.3 19.7 2 18 2 C 16.3 2 15 3.3 15 5 C 15 5.2 15 5.5 15.1 5.7 L 8 9.8 C 7.5 9.3 6.8 9 6 9 C 4.3 9 3 10.3 3 12 C 3 13.7 4.3 15 6 15 C 6.8 15 7.5 14.7 8 14.2 L 15.1 18.4 C 15.1 18.6 15 18.8 15 19 C 15 20.6 16.3 21.9 18 21.9 C 19.7 21.9 21 20.6 21 19 C 21 17.4 19.7 16.1 18 16.1 Z";
+            clicked => {
+                if (root.playlist == "") {
+                    root.new-playlist();
+                } else {
+                    root.share-playlist();
+                }
+            }
+        }
+        RoundButton {
+            x: parent.width - root.right-space - 64px;
+            y: root.top-space + 8px;
+            size: 48px;
+            label: "Menu";
+            symbol: "M 12 8 C 13.1 8 14 7.1 14 6 C 14 4.9 13.1 4 12 4 C 10.9 4 10 4.9 10 6 C 10 7.1 10.9 8 12 8 Z M 12 10 C 10.9 10 10 10.9 10 12 C 10 13.1 10.9 14 12 14 C 13.1 14 14 13.1 14 12 C 14 10.9 13.1 10 12 10 Z M 12 16 C 10.9 16 10 16.9 10 18 C 10 19.1 10.9 20 12 20 C 13.1 20 14 19.1 14 18 C 14 16.9 13.1 16 12 16 Z";
+            clicked => { root.open-menu(); }
+        }
+        VerticalLayout {
+            y: root.top-space + 64px;
+            height: parent.height - self.y - root.list-bottom;
+            if root.new-version != "": HorizontalLayout {
+                padding-left: root.left-space + 16px;
+                padding-right: root.right-space + 16px;
+                padding-bottom: 10px;
+                NewVersion {
+                    version: root.new-version;
+                    get => { root.get-new(); }
+                    skip => { root.skip-new(); }
+                }
+            }
+            if root.error != "": HorizontalLayout {
+                padding-left: root.left-space + 16px;
+                padding-right: root.right-space + 16px;
+                padding-bottom: 10px;
+                Text {
+                    text: root.error;
+                    color: #ff9a9a;
+                    wrap: word-wrap;
+                }
+            }
+            if root.playlist != "" && root.playlist-rows.length > 0: HorizontalLayout {
+                height: 44px;
+                padding-bottom: 8px;
+                padding-top: 2px;
+                padding-left: root.left-space + 16px;
+                padding-right: root.right-space + 16px;
+                spacing: 8px;
+                alignment: start;
+                Chip {
+                    label: "Play";
+                    selected: true;
+                    clicked => { root.play-playlist(false); }
+                }
+                Chip {
+                    label: "Shuffle";
+                    clicked => { root.play-playlist(true); }
+                }
+            }
+            if root.playlist-rows.length == 0: VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+                spacing: 18px;
+                padding-left: root.left-space + 32px;
+                padding-right: root.right-space + 32px;
+                padding-bottom: 64px;
+                Text {
+                    text: root.playlist == "" ? "A playlist holds radio stations, links and videos, in your order. You can share it, and open it on a computer too." : "Nothing is in it yet. Add stations, links and videos with the three dots beside them: “Add to a playlist”.";
+                    color: #a8b0c8;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                if root.playlist == "": HorizontalLayout {
+                    alignment: center;
+                    BigButton {
+                        label: "New playlist";
+                        clicked => { root.new-playlist(); }
+                    }
+                }
+            }
+            if root.playlist-rows.length > 0: ListView {
+                property <string> shown: root.playlist;
+                changed shown => { self.content-y = 0; }
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                vertical-scrollbar-policy: always-off;
+                for item[i] in root.playlist-rows: OnlineRow {
+                    item: item;
+                    has-star: false;
+                    left-space: root.left-space;
+                    right-space: root.right-space;
+                    clicked => { root.open-playlist-row(i); }
+                    menu => { root.menu-for-playlist-row(i); }
+                }
+            }
+        }
+    }
+    // The TV that was chosen: everything plays there.
+    if !root.loaded && !root.floating && !root.keyboard && root.cast-name != "": Rectangle {
+        x: 0;
+        y: root.height - root.list-bottom;
+        width: root.width;
+        height: 48px;
+        background: strip.pressed ? #2a3150 : #1c2136;
+        accessible-role: button;
+        accessible-label: "Plays on " + root.cast-name;
+        accessible-action-default => { root.open-cast(); }
+        Symbol {
+            x: root.left-space + 16px;
+            size: 22px;
+            fill: #5c9dff;
+            commands: "M 21 3 H 3 C 1.9 3 1 3.9 1 5 V 8 H 3 V 5 H 21 V 19 H 14 V 21 H 21 C 22.1 21 23 20.1 23 19 V 5 C 23 3.9 22.1 3 21 3 Z M 1 18 V 21 H 4 C 4 19.3 2.7 18 1 18 Z M 1 14 V 16 C 3.8 16 6 18.2 6 21 H 8 C 8 17.1 4.9 14 1 14 Z M 1 10 V 12 C 6 12 10 16 10 21 H 12 C 12 14.9 7.1 10 1 10 Z";
+        }
+        Text {
+            x: root.left-space + 52px;
+            width: parent.width - self.x - root.right-space - 16px;
+            text: "Plays on " + root.cast-name;
+            color: white;
+            overflow: elide;
+        }
+        strip := TouchArea {
+            clicked => { root.open-cast(); }
+        }
+    }
+    if !root.loaded && !root.floating && !root.keyboard: Rectangle {
+        x: 0;
+        y: root.height - self.height;
+        width: root.width;
+        height: root.bottom-space + 60px;
+        background: #0f1220;
+        // Not to the list below it.
+        TouchArea { }
+        HorizontalLayout {
+            y: 0;
+            height: 60px;
+            padding-left: root.left-space;
+            padding-right: root.right-space;
+            Tab {
+                symbol: "M 4 4 H 20 C 21.1 4 22 4.9 22 6 V 18 C 22 19.1 21.1 20 20 20 H 4 C 2.9 20 2 19.1 2 18 V 6 C 2 4.9 2.9 4 4 4 Z M 10 8 V 16 L 16 12 Z";
+                label: "Videos";
+                selected: root.tab == 0;
+                clicked => {
+                    keys.focus();
+                    root.tab = 0;
+                }
+            }
+            Tab {
+                symbol: "M 3.2 6.2 C 2.5 6.5 2 7.2 2 8 V 20 C 2 21.1 2.9 22 4 22 H 20 C 21.1 22 22 21.1 22 20 V 8 C 22 6.9 21.1 6 20 6 H 8.3 L 16.6 2.6 L 15.9 1 Z M 7 20 C 5.3 20 4 18.7 4 17 C 4 15.3 5.3 14 7 14 C 8.7 14 10 15.3 10 17 C 10 18.7 8.7 20 7 20 Z M 20 12 H 18 V 10 H 16 V 12 H 4 V 8 H 20 Z";
+                label: "Online";
+                selected: root.tab == 1;
+                clicked => {
+                    keys.focus();
+                    root.tab = 1;
+                    root.show-online();
+                }
+            }
+            Tab {
+                symbol: "M 3 6 H 15 V 8 H 3 Z M 3 10 H 15 V 12 H 3 Z M 3 14 H 11 V 16 H 3 Z M 13 13 V 21 L 20 17 Z";
+                label: "Playlists";
+                selected: root.tab == 2;
+                clicked => {
+                    keys.focus();
+                    root.tab = 2;
+                    root.show-playlists();
+                }
+            }
+        }
+    }
+    // ---- only sound ----
+    if root.loaded && !root.floating && !root.has-picture: VerticalLayout {
+        property <bool> low: root.height < 560px;
+        x: root.left-space + 24px;
+        y: root.top-space + (self.low ? 60px : root.height * 0.13);
+        width: root.width - root.left-space - root.right-space - 48px;
+        spacing: 10px;
+        alignment: start;
+        if !low: HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 132px;
+                height: 132px;
+                border-radius: 24px;
+                background: #1c2136;
+                Symbol {
+                    size: 64px;
+                    fill: #5c9dff;
+                    commands: root.online ? "M 3.2 6.2 C 2.5 6.5 2 7.2 2 8 V 20 C 2 21.1 2.9 22 4 22 H 20 C 21.1 22 22 21.1 22 20 V 8 C 22 6.9 21.1 6 20 6 H 8.3 L 16.6 2.6 L 15.9 1 Z M 7 20 C 5.3 20 4 18.7 4 17 C 4 15.3 5.3 14 7 14 C 8.7 14 10 15.3 10 17 C 10 18.7 8.7 20 7 20 Z M 20 12 H 18 V 10 H 16 V 12 H 4 V 8 H 20 Z" : "M 12 3 V 13.6 C 11.4 13.2 10.7 13 10 13 C 7.8 13 6 14.8 6 17 C 6 19.2 7.8 21 10 21 C 12.2 21 14 19.2 14 17 V 7 H 18 V 3 Z";
+                }
+            }
+        }
+        Text {
+            text: root.song != "" ? root.song : root.video-title;
+            color: white;
+            font-size: low ? 17px : 21px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            overflow: elide;
+            max-height: low ? 24px : 84px;
+        }
+        Text {
+            text: root.casting ? "On " + root.cast-name + ": " + root.cast-state : root.connecting || root.waiting ? "Connecting…" : root.song != "" ? root.video-title : "";
+            color: #a8b0c8;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // ---- the picture is on a TV ----
+    if root.loaded && !root.floating && root.casting && root.has-picture: Rectangle {
+        property <bool> low: root.height < 480px;
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #0f1220;
+        VerticalLayout {
+            x: root.left-space + 24px;
+            y: root.top-space + (low ? 60px : root.height * 0.15);
+            width: parent.width - root.left-space - root.right-space - 48px;
+            spacing: 8px;
+            alignment: start;
+            if !low: HorizontalLayout {
+                alignment: center;
+                Symbol {
+                    size: 72px;
+                    fill: #5c9dff;
+                    commands: "M 21 3 H 3 C 1.9 3 1 3.9 1 5 V 8 H 3 V 5 H 21 V 19 H 14 V 21 H 21 C 22.1 21 23 20.1 23 19 V 5 C 23 3.9 22.1 3 21 3 Z M 1 18 V 21 H 4 C 4 19.3 2.7 18 1 18 Z M 1 14 V 16 C 3.8 16 6 18.2 6 21 H 8 C 8 17.1 4.9 14 1 14 Z M 1 10 V 12 C 6 12 10 16 10 21 H 12 C 12 14.9 7.1 10 1 10 Z";
+                }
+            }
+            Text {
+                text: "On " + root.cast-name;
+                color: white;
+                font-size: low ? 17px : 21px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: root.cast-state;
+                color: #a8b0c8;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // ---- over the video ----
+    if root.loaded && !root.floating && root.level-shown: Rectangle {
+        y: root.message-y;
+        width: 236px;
+        height: 44px;
+        border-radius: 22px;
+        background: #000000a0;
+        Symbol {
+            x: 16px;
+            size: 22px;
+            commands: root.level-brightness ? "M 12 7 C 9.2 7 7 9.2 7 12 C 7 14.8 9.2 17 12 17 C 14.8 17 17 14.8 17 12 C 17 9.2 14.8 7 12 7 Z M 11 1 H 13 V 5 H 11 Z M 11 19 H 13 V 23 H 11 Z M 1 11 H 5 V 13 H 1 Z M 19 11 H 23 V 13 H 19 Z M 4.9 3.5 L 7.7 6.3 L 6.3 7.7 L 3.5 4.9 Z M 17.7 16.3 L 20.5 19.1 L 19.1 20.5 L 16.3 17.7 Z M 19.1 3.5 L 20.5 4.9 L 17.7 7.7 L 16.3 6.3 Z M 6.3 16.3 L 7.7 17.7 L 4.9 20.5 L 3.5 19.1 Z" : root.level > 0 ? "M 3 9 V 15 H 7 L 12 20 V 4 L 7 9 Z M 16.5 12 C 16.5 10.2 15.5 8.7 14 8 V 16 C 15.5 15.3 16.5 13.8 16.5 12 Z M 14 3.2 V 5.3 C 16.9 6.2 19 8.8 19 12 C 19 15.2 16.9 17.8 14 18.7 V 20.8 C 18 19.9 21 16.3 21 12 C 21 7.7 18 4.1 14 3.2 Z" : "M 3 9 V 15 H 7 L 12 20 V 4 L 7 9 Z";
+        }
+        Rectangle {
+            x: 52px;
+            width: 118px;
+            height: 4px;
+            border-radius: 2px;
+            background: #ffffff55;
+            Rectangle {
+                x: 0;
+                width: parent.width * root.level;
+                border-radius: 2px;
+                background: #5c9dff;
+            }
+        }
+        Text {
+            x: 180px;
+            text: Math.round(root.level * 100) + "%";
+            color: white;
+        }
+    }
+    if root.loaded && !root.floating && !root.level-shown && root.message != "": Rectangle {
+        y: root.message-y;
+        width: min(message-text.preferred-width + 44px, root.width - 24px);
+        // Long ones take two or three lines.
+        height: max(44px, message-text.preferred-height + 20px);
+        border-radius: 22px;
+        background: #000000a0;
+        message-text := Text {
+            width: parent.width - 32px;
+            text: root.message;
+            color: white;
+            font-size: self.text.character-count > 34 ? 15px : 19px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+    if root.loaded && !root.floating && root.has-picture && !root.casting && (root.connecting || root.waiting || (root.online && !root.picture-ready)): Text {
+        y: root.height * 0.3;
+        text: "Loading…";
+        color: white;
+    }
+
+    overlay := Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        visible: root.loaded && root.controls;
+
+        Rectangle {
+            y: 0;
+            height: root.top-space + 88px;
+            background: @linear-gradient(180deg, #000000b0, #00000000);
+        }
+        Rectangle {
+            y: parent.height - self.height;
+            height: root.bottom-space + 120px;
+            background: @linear-gradient(0deg, #000000b0, #00000000);
+        }
+
+        HorizontalLayout {
+            x: root.left-space + 16px;
+            y: root.top-space + 8px;
+            width: parent.width - root.left-space - root.right-space - 32px;
+            height: 48px;
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.video-title;
+                    color: white;
+                    font-size: 17px;
+                    overflow: elide;
+                }
+            }
+            if root.online: RoundButton {
+                size: 48px;
+                label: root.station-saved ? "Take away from the saved ones" : "Save";
+                symbol: root.station-saved ? "M 12 17.3 L 18.2 21 L 16.5 14 L 22 9.2 L 14.8 8.6 L 12 2 L 9.2 8.6 L 2 9.2 L 7.5 14 L 5.8 21 Z" : "M 22 9.2 L 14.8 8.6 L 12 2 L 9.2 8.6 L 2 9.2 L 7.5 14 L 5.8 21 L 12 17.3 L 18.2 21 L 16.5 14 Z M 12 15.4 L 8.2 17.7 L 9.2 13.4 L 5.9 10.5 L 10.3 10.1 L 12 6.1 L 13.7 10.1 L 18.1 10.5 L 14.8 13.4 L 15.8 17.7 Z";
+                clicked => { root.star-playing(); }
+            }
+            RoundButton {
+                size: 48px;
+                label: "Play on a TV or speaker";
+                tint: root.casting ? #5c9dff : white;
+                symbol: "M 21 3 H 3 C 1.9 3 1 3.9 1 5 V 8 H 3 V 5 H 21 V 19 H 14 V 21 H 21 C 22.1 21 23 20.1 23 19 V 5 C 23 3.9 22.1 3 21 3 Z M 1 18 V 21 H 4 C 4 19.3 2.7 18 1 18 Z M 1 14 V 16 C 3.8 16 6 18.2 6 21 H 8 C 8 17.1 4.9 14 1 14 Z M 1 10 V 12 C 6 12 10 16 10 21 H 12 C 12 14.9 7.1 10 1 10 Z";
+                clicked => { root.open-cast(); }
+            }
+            if root.has-picture: RoundButton {
+                size: 48px;
+                label: "Sound and subtitles";
+                symbol: "M 4 4 H 20 C 21.1 4 22 4.9 22 6 V 18 C 22 19.1 21.1 20 20 20 H 4 C 2.9 20 2 19.1 2 18 V 6 C 2 4.9 2.9 4 4 4 Z M 5 11 V 13 H 9 V 11 Z M 11 11 V 13 H 19 V 11 Z M 5 15 V 17 H 13 V 15 Z M 15 15 V 17 H 19 V 15 Z";
+                clicked => { root.open-tracks(); }
+            }
+            RoundButton {
+                size: 48px;
+                label: "Menu";
+                symbol: "M 12 8 C 13.1 8 14 7.1 14 6 C 14 4.9 13.1 4 12 4 C 10.9 4 10 4.9 10 6 C 10 7.1 10.9 8 12 8 Z M 12 10 C 10.9 10 10 10.9 10 12 C 10 13.1 10.9 14 12 14 C 13.1 14 14 13.1 14 12 C 14 10.9 13.1 10 12 10 Z M 12 16 C 10.9 16 10 16.9 10 18 C 10 19.1 10.9 20 12 20 C 13.1 20 14 19.1 14 18 C 14 16.9 13.1 16 12 16 Z";
+                clicked => { root.open-menu(); }
+            }
+        }
+
+        HorizontalLayout {
+            y: (parent.height - self.height) / 2;
+            height: 76px;
+            alignment: center;
+            // Five of them have to fit on a narrow phone.
+            spacing: root.has-next || root.has-previous ? clamp((parent.width - 300px) / 4, 6px, 36px) : 36px;
+            if root.has-next || root.has-previous: VerticalLayout {
+                alignment: center;
+                RoundButton {
+                    size: 48px;
+                    label: "Previous";
+                    symbol: "M 6 6 H 8 V 18 H 6 Z M 9.5 12 L 18 18 V 6 Z";
+                    clicked => { root.previous(); }
+                }
+            }
+            if !root.live: VerticalLayout {
+                alignment: center;
+                RoundButton {
+                    label: "Back 10 seconds";
+                    symbol: "M 11 18 V 6 L 2.5 12 Z M 20 18 V 6 L 11.5 12 Z";
+                    clicked => { root.skip(false); }
+                }
+            }
+            RoundButton {
+                size: 76px;
+                label: root.playing ? "Pause" : "Play";
+                symbol: root.playing ? "M 6 5 H 10 V 19 H 6 Z M 14 5 H 18 V 19 H 14 Z" : "M 8 5 V 19 L 19 12 Z";
+                clicked => { root.play-pause(); }
+            }
+            if !root.live: VerticalLayout {
+                alignment: center;
+                RoundButton {
+                    label: "Forward 10 seconds";
+                    symbol: "M 4 18 V 6 L 12.5 12 Z M 13 18 V 6 L 21.5 12 Z";
+                    clicked => { root.skip(true); }
+                }
+            }
+            if root.has-next || root.has-previous: VerticalLayout {
+                alignment: center;
+                RoundButton {
+                    size: 48px;
+                    label: "Next";
+                    enabled: root.has-next;
+                    symbol: "M 6 18 L 14.5 12 L 6 6 Z M 16 6 V 18 H 18 V 6 Z";
+                    clicked => { root.next(); }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            x: root.left-space + 16px;
+            y: parent.height - root.bottom-space - 60px;
+            width: parent.width - root.left-space - root.right-space - 32px;
+            height: 48px;
+            spacing: 14px;
+            visible: !root.live;
+            Text {
+                text: root.clock(bar.shown);
+                color: white;
+                vertical-alignment: center;
+            }
+            bar := SeekBar {
+                horizontal-stretch: 1;
+                position: root.position;
+                duration: root.duration;
+                marks: root.marks;
+                seek(to) => {
+                    root.position = to;
+                    root.seek(to);
+                }
+                touched => { root.touched(); }
+            }
+            Text {
+                text: root.clock(root.duration);
+                color: white;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if root.loaded && root.controls && root.live && !root.connecting: HorizontalLayout {
+        y: root.height - root.bottom-space - 60px;
+        height: 48px;
+        alignment: center;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 9px;
+                height: 9px;
+                border-radius: 4.5px;
+                background: root.playing ? #ff5c5c : #8a92a8;
+            }
+        }
+        Text {
+            text: root.playing ? "Live" : "Paused";
+            color: white;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.loaded && !root.floating && root.sponsor != "": Rectangle {
+        x: root.width - self.width - root.right-space - 16px;
+        y: root.height - root.controls-height - 60px;
+        width: sponsor-text.preferred-width + 40px;
+        height: 48px;
+        border-radius: 24px;
+        background: sponsor-area.pressed ? #f0b43c : #000000c0;
+        border-width: 1px;
+        border-color: #f0b43c;
+        accessible-role: button;
+        accessible-label: root.sponsor;
+        accessible-action-default => { root.skip-sponsor(); }
+        sponsor-text := Text {
+            text: root.sponsor;
+            color: sponsor-area.pressed ? #07080f : white;
+            font-size: 16px;
+            font-weight: 600;
+        }
+        sponsor-area := TouchArea {
+            clicked => { root.skip-sponsor(); }
+        }
+    }
+
+    // ---- a short message on the start screens ----
+    if !root.loaded && !root.floating && root.message != "": Rectangle {
+        y: root.height - root.list-bottom - 60px;
+        width: min(note.preferred-width + 40px, root.width - 32px);
+        height: 44px;
+        border-radius: 22px;
+        background: #2a3150;
+        note := Text {
+            width: parent.width - 40px;
+            text: root.message;
+            color: white;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // ---- menu ----
+    if root.menu-open && !root.floating: back-of-menu := Rectangle {
+        private property <length> below: root.keyboard ? root.virtual-keyboard-size.height : root.bottom-space;
+        private property <length> top: 48px + (root.menu-search ? 56px : 0px);
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #00000080;
+        TouchArea {
+            clicked => { root.close-menu(); }
+        }
+        Rectangle {
+            width: min(root.width - root.left-space - root.right-space, 520px);
+            // With a field it keeps its height while lines come and go.
+            height: min(back-of-menu.top + (root.menu-search ? 1000 : root.menu-items.length) * 50px + back-of-menu.below + 12px, root.height - root.top-space - 24px);
+            y: parent.height - self.height;
+            background: #171b2c;
+            border-top-left-radius: 18px;
+            border-top-right-radius: 18px;
+            clip: true;
+            // Touches beside the lines don't close it.
+            TouchArea { }
+            Text {
+                x: 20px;
+                y: 4px;
+                width: parent.width - 40px;
+                height: 44px;
+                text: root.menu-title;
+                color: white;
+                font-size: 17px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if root.menu-search: Rectangle {
+                x: 16px;
+                y: 48px;
+                width: parent.width - 32px;
+                height: 46px;
+                border-radius: 23px;
+                background: #ffffff1c;
+                clip: true;
+                SearchField {
+                    width: 100%;
+                    height: 100%;
+                    hint: "Find";
+                    typed(text, unfinished, place) => { root.menu-find(text, unfinished, place); }
+                    accepted => { keys.focus(); }
+                    back => { root.back(); }
+                }
+            }
+            ListView {
+                property <string> shown: root.menu-page;
+                changed shown => { self.content-y = 0; }
+                y: back-of-menu.top;
+                height: parent.height - self.y - back-of-menu.below;
+                horizontal-scrollbar-policy: always-off;
+                vertical-scrollbar-policy: always-off;
+                for item[i] in root.menu-items: MenuLine {
+                    item: item;
+                    clicked => { root.menu-chosen(i); }
+                    step(more) => { root.menu-step(i, more); }
+                }
+            }
+        }
+    }
+
+    // ---- a name for a playlist, or an address ----
+    // Not `if`: the field has to be there to get the keyboard.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: #000000a0;
+        visible: root.naming && !root.floating;
+        TouchArea {
+            clicked => { root.stop-naming(); }
+        }
+        Rectangle {
+            y: root.top-space + min(72px, root.height * 0.04);
+            width: min(root.width - root.left-space - root.right-space - 32px, 440px);
+            height: 176px;
+            border-radius: 18px;
+            background: #171b2c;
+            TouchArea { }
+            Text {
+                x: 20px;
+                y: 14px;
+                text: root.naming-title;
+                color: white;
+                font-size: 17px;
+                font-weight: 600;
+            }
+            Rectangle {
+                x: 16px;
+                y: 50px;
+                width: parent.width - 32px;
+                height: 48px;
+                border-radius: 12px;
+                background: #ffffff1c;
+                clip: true;
+                name-field := SearchField {
+                    width: 100%;
+                    height: 100%;
+                    hint: root.naming-address ? "For example 192.168.1.30" : "Name of the playlist";
+                    enabled: root.naming;
+                    typed(text, unfinished, place) => { root.type-name(text, unfinished, place); }
+                    accepted => { root.name-done(); }
+                    back => { root.back(); }
+                }
+            }
+            HorizontalLayout {
+                y: 114px;
+                height: 44px;
+                padding-right: 16px;
+                alignment: end;
+                spacing: 10px;
+                BigButton {
+                    width: 110px;
+                    height: 44px;
+                    label: "Cancel";
+                    main: false;
+                    clicked => { root.stop-naming(); }
+                }
+                BigButton {
+                    width: 110px;
+                    height: 44px;
+                    label: root.naming-address ? "Connect" : "Save";
+                    clicked => { root.name-done(); }
+                }
+            }
+        }
+    }
+}

@@ -7,25 +7,16 @@
 use std::path::Path;
 use std::rc::Rc;
 
+use online::playlist::{self, EXTENSIONS, Entry, display_name};
 use player_core::Player;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::AppWindow;
 
-/// Extensions read as playlists.
-pub const EXTENSIONS: &[&str] = &["m3u", "m3u8", "pls", "xspf"];
-
 pub fn is_playlist(p: &Path) -> bool {
     p.extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .is_some_and(|e| EXTENSIONS.contains(&e.as_str()))
-}
-
-/// One entry of mpv's playlist.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Entry {
-    pub file: String,
-    pub title: Option<String>,
 }
 
 fn entries(p: &Player) -> Vec<Entry> {
@@ -45,149 +36,20 @@ fn entries(p: &Player) -> Vec<Entry> {
 // ---- reading ----
 
 /// The entries of a playlist file, paths made absolute against its folder.
-pub fn read(path: &Path) -> std::io::Result<Vec<String>> {
-    let bytes = std::fs::read(path)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let text = text.trim_start_matches('\u{feff}');
+pub fn read(path: &Path) -> std::io::Result<Vec<Entry>> {
     let base = path.parent().unwrap_or(Path::new("/"));
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    Ok(match ext.as_str() {
-        "xspf" => parse_xspf(text, base),
-        "pls" => parse_pls(text, base),
-        _ => parse_m3u(text, base),
-    })
-}
-
-fn resolve(item: &str, base: &Path) -> String {
-    let item = item.trim();
-    if let Some(rest) = item.strip_prefix("file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        return crate::percent_decode(rest);
-    }
-    if item.contains("://") {
-        return item.to_owned();
-    }
-    // Windows-made playlists: backslashes.
-    let item = item.replace('\\', "/");
-    let p = Path::new(&item);
-    if p.is_absolute() {
-        item
-    } else {
-        base.join(p).to_string_lossy().into_owned()
-    }
-}
-
-pub fn parse_m3u(text: &str, base: &Path) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| resolve(l, base))
-        .collect()
-}
-
-pub fn parse_pls(text: &str, base: &Path) -> Vec<String> {
-    let mut items: Vec<(u32, String)> = text
-        .lines()
-        .filter_map(|l| {
-            let (k, v) = l.trim().split_once('=')?;
-            let n = k.trim().strip_prefix("File")?.parse().ok()?;
-            Some((n, resolve(v, base)))
-        })
-        .collect();
-    items.sort_by_key(|i| i.0);
-    items.into_iter().map(|i| i.1).collect()
-}
-
-pub fn parse_xspf(text: &str, base: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(i) = rest.find("<location>") {
-        rest = &rest[i + "<location>".len()..];
-        let Some(end) = rest.find("</location>") else {
-            break;
-        };
-        out.push(resolve(&xml_unescape(&rest[..end]), base));
-        rest = &rest[end..];
-    }
-    out
-}
-
-fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-// ---- writing ----
-
-pub fn write_m3u(entries: &[Entry]) -> String {
-    let mut out = String::from("#EXTM3U\n");
-    for e in entries {
-        if let Some(t) = &e.title {
-            out.push_str(&format!("#EXTINF:-1,{}\n", t.replace('\n', " ")));
-        }
-        out.push_str(&e.file);
-        out.push('\n');
-    }
-    out
-}
-
-fn uri(file: &str) -> String {
-    if file.contains("://") {
-        return file.to_owned();
-    }
-    let mut out = String::from("file://");
-    for b in file.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
+    let mut list = playlist::parse(&std::fs::read(path)?, base);
+    // Made on another computer or a phone: the files may lie beside it.
+    for e in list.iter_mut().filter(|e| !e.is_link()) {
+        let beside = base.join(playlist::file_name(&e.file));
+        if !Path::new(&e.file).exists() && beside.exists() {
+            e.file = beside.to_string_lossy().into_owned();
         }
     }
-    out
-}
-
-pub fn write_xspf(entries: &[Entry]) -> String {
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\n  <trackList>\n",
-    );
-    for e in entries {
-        out.push_str("    <track>\n");
-        out.push_str(&format!(
-            "      <location>{}</location>\n",
-            xml_escape(&uri(&e.file))
-        ));
-        if let Some(t) = &e.title {
-            out.push_str(&format!("      <title>{}</title>\n", xml_escape(t)));
-        }
-        out.push_str("    </track>\n");
-    }
-    out.push_str("  </trackList>\n</playlist>\n");
-    out
+    Ok(list)
 }
 
 // ---- reordering ----
-
-fn display_name(e: &Entry) -> String {
-    e.title.clone().unwrap_or_else(|| {
-        Path::new(&e.file)
-            .file_name()
-            .map_or_else(|| e.file.clone(), |n| n.to_string_lossy().into_owned())
-    })
-}
 
 /// The order (old indices) for a sort: "title", "file", "folder", "reverse".
 pub fn order(entries: &[Entry], how: &str) -> Vec<usize> {
@@ -348,10 +210,11 @@ fn write_playlist(ui: &AppWindow, mut path: std::path::PathBuf, list: &[Entry]) 
     let xspf = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("xspf"));
+    let folder = path.parent().unwrap_or(Path::new("/"));
     let text = if xspf {
-        write_xspf(list)
+        playlist::write_xspf(list)
     } else {
-        write_m3u(list)
+        playlist::write_m3u(&playlist::relative_to(list, folder))
     };
     ui.set_toast(
         match std::fs::write(&path, text) {
@@ -399,36 +262,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn m3u_and_pls_and_xspf() {
-        let base = Path::new("/music");
-        let m3u = "#EXTM3U\n#EXTINF:123,Song\nalbum/01.flac\n/abs/x.mp3\nhttps://radio/x\nfile:///a%20b.ogg\n";
-        assert_eq!(
-            parse_m3u(m3u, base),
-            [
-                "/music/album/01.flac",
-                "/abs/x.mp3",
-                "https://radio/x",
-                "/a b.ogg"
-            ]
-        );
-        let pls = "[playlist]\nFile2=b.mp3\nFile1=a.mp3\nTitle1=A\nNumberOfEntries=2\n";
-        assert_eq!(parse_pls(pls, base), ["/music/a.mp3", "/music/b.mp3"]);
-        let list = vec![
-            Entry {
-                file: "/m/a & b.mp3".into(),
-                title: Some("A <1>".into()),
-            },
-            Entry {
-                file: "https://x/y".into(),
-                title: None,
-            },
-        ];
-        let x = write_xspf(&list);
-        assert_eq!(parse_xspf(&x, base), ["/m/a & b.mp3", "https://x/y"]);
-        assert_eq!(
-            parse_m3u(&write_m3u(&list), base),
-            ["/m/a & b.mp3", "https://x/y"]
-        );
+    fn finds_files_beside_the_playlist() {
+        let dir = std::env::temp_dir().join(format!("smp-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.mp3"), "").unwrap();
+        let file = dir.join("list.m3u8");
+        std::fs::write(&file, "D:\\Music\\a.mp3\nb.mp3\n").unwrap();
+        let list = read(&file).unwrap();
+        let path = |name| dir.join(name).to_string_lossy().into_owned();
+        assert_eq!(list[0].file, path("a.mp3"));
+        assert_eq!(list[1].file, path("b.mp3"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

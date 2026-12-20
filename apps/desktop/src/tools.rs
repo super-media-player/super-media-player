@@ -11,6 +11,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use online::release::{self, is_newer};
 use sha2::{Digest, Sha256};
 
 use crate::settings;
@@ -274,27 +275,11 @@ fn auto_update_ytdlp() -> Result<Option<String>, String> {
     Ok(Some(latest))
 }
 
-/// The player's own releases on GitHub.
-const APP_LATEST_API: &str =
-    "https://api.github.com/repos/super-media-player/super-media-player/releases/latest";
-pub const APP_RELEASES_PAGE: &str =
-    "https://github.com/super-media-player/super-media-player/releases/latest";
-
 /// The newest released version of the player ("0.69.0"), when it is newer
 /// than this one. `Ok(None)` when this one is up to date.
 pub fn newer_app_release() -> Result<Option<String>, String> {
-    let json = String::from_utf8(get(APP_LATEST_API, 1 << 20)?).map_err(|_| "bad reply")?;
-    let tag = crate::artist::json_string_field(&json, "tag_name").ok_or("no version in reply")?;
-    let latest = tag.trim_start_matches(['v', 'V']).to_owned();
-    Ok(is_newer(&latest, env!("CARGO_PKG_VERSION")).then_some(latest))
-}
-
-/// yt-dlp versions are dates ("2026.11.03", nightlies add ".123456") and
-/// the player's are "0.69.0", so newer means greater number by number.
-fn is_newer(latest: &str, current: &str) -> bool {
-    let parse = |v: &str| -> Vec<u64> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
-    let (l, c) = (parse(latest), parse(current));
-    !l.iter().all(|&n| n == 0) && l > c
+    let json = String::from_utf8(get(release::LATEST, 1 << 20)?).map_err(|_| "bad reply")?;
+    release::newer(&json, env!("CARGO_PKG_VERSION"))
 }
 
 fn stamp(name: &str) -> Option<PathBuf> {

@@ -50,21 +50,21 @@ mod shortcuts;
 mod signal;
 mod silence;
 mod skins;
-mod sponsor;
 mod state;
 mod subsync;
 mod thumbs;
-mod tls;
 mod tools;
 mod transcribe;
 mod video;
 mod visual;
 
+use casting::tls;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use online::playlist::{self, Entry, percent_decode};
 use player_core::{LoadMode, Player, PlayerConfig, Seek, TrackKind};
 use slint::ComponentHandle;
 
@@ -609,25 +609,6 @@ fn parse_input(s: &str) -> Option<Input> {
         None => PathBuf::from(s),
     };
     Some(Input::Path(process::full_path(&path)))
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let hex = |j: usize| b.get(j).and_then(|c| (*c as char).to_digit(16));
-        if b[i] == b'%'
-            && let (Some(h), Some(l)) = (hex(i + 1), hex(i + 2))
-        {
-            out.push((h * 16 + l) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Libraries that decrypt Blu-rays are chosen with environment variables,
@@ -2406,7 +2387,7 @@ fn check_app_release(ui: &AppWindow) {
                     ui.set_toast(
                         format!(
                             "Super Media Player {latest} is out: {}",
-                            tools::APP_RELEASES_PAGE
+                            online::release::PAGE
                         )
                         .into(),
                     );
@@ -2427,7 +2408,7 @@ fn check_app_release(ui: &AppWindow) {
                         if !yes {
                             return;
                         }
-                        if let Err(e) = open_folder(Path::new(tools::APP_RELEASES_PAGE)) {
+                        if let Err(e) = open_folder(Path::new(online::release::PAGE)) {
                             ui.set_toast(format!("Could not open the browser: {e}").into());
                         }
                     },
@@ -2652,12 +2633,13 @@ fn disc_loaded(player: &Player) -> bool {
 }
 
 fn open_inputs_as(ui: &AppWindow, inputs: Vec<Input>, how: Open) {
-    let mut items: Vec<String> = Vec::new();
+    let mut items: Vec<Entry> = Vec::new();
+    let untitled = |file| Entry { file, title: None };
     let mut disc_plan: Option<DiscPlan> = None;
     let mut missing = Vec::new();
     for input in inputs {
         match input {
-            Input::Url(u) => items.push(u),
+            Input::Url(u) => items.push(untitled(u)),
             Input::Path(p) if !p.exists() => missing.push(p.display().to_string()),
             Input::Path(p) if playlists::is_playlist(&p) => match playlists::read(&p) {
                 Ok(list) => items.extend(list),
@@ -2674,9 +2656,13 @@ fn open_inputs_as(ui: &AppWindow, inputs: Vec<Input>, how: Open) {
                             disc_plan.get_or_insert(plan);
                         }
                     }
-                    items.extend(found.into_iter().map(|f| f.to_string_lossy().into_owned()));
+                    items.extend(
+                        found
+                            .into_iter()
+                            .map(|f| untitled(f.to_string_lossy().into_owned())),
+                    );
                 } else {
-                    items.push(p.to_string_lossy().into_owned());
+                    items.push(untitled(p.to_string_lossy().into_owned()));
                 }
             }
         }
@@ -2711,11 +2697,16 @@ fn open_inputs_as(ui: &AppWindow, inputs: Vec<Input>, how: Open) {
             disc::reset_cache(player);
         }
         let first_new = player.get_double("playlist-count").unwrap_or(0.0) as usize;
-        for item in &items {
-            if let Err(e) = player.load(item, mode) {
-                log::warn!("{e}");
+        // Names from a playlist file show in ours at once.
+        let titled = items.iter().any(|i| i.title.is_some());
+        let whole = titled.then(|| player.load_m3u(&playlist::write_m3u(&items), mode));
+        if !matches!(whole, Some(Ok(()))) {
+            for item in &items {
+                if let Err(e) = player.load(&item.file, mode) {
+                    log::warn!("{e}");
+                }
+                mode = LoadMode::Append;
             }
-            mode = LoadMode::Append;
         }
         if how == Open::AddAndPlay
             && let Err(e) = player.play_index(first_new)

@@ -353,3 +353,31 @@ fn hidden_player_encodes_a_clip() {
     let len = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     assert!(len > 1000, "clip is {len} bytes");
 }
+
+/// Titles of a playlist are there before its files are played, and files from
+/// it do play.
+#[test]
+fn playlist_with_titles() {
+    let (Some(tone), Some((player, rx))) = (audio_fixture(), start()) else {
+        return;
+    };
+    let tone = tone.to_string_lossy();
+    let m3u =
+        format!("#EXTM3U\n#EXTINF:-1,Kiss, live\n{tone}\n#EXTINF:-1,Later\nhttp://127.0.0.1:9/x\n");
+    let titles = |player: &Player| -> Vec<Option<String>> {
+        let list = player.get_value("playlist").unwrap_or_default();
+        list.as_array()
+            .iter()
+            .map(|e| e.str_field("title"))
+            .collect()
+    };
+    player.load_m3u(&m3u, LoadMode::Replace).unwrap();
+    wait_for(&rx, "file loaded", |e| matches!(e, PlayerEvent::FileLoaded));
+    assert_eq!(player.get_string("path").as_deref(), Some(&*tone));
+    let later = Some("Later".to_owned());
+    assert_eq!(titles(&player)[1], later);
+    player.load_m3u(&m3u, LoadMode::Append).unwrap();
+    player.load_m3u(&m3u, LoadMode::AppendPlay).unwrap();
+    assert_eq!(titles(&player).len(), 6);
+    assert_eq!(titles(&player)[5], later);
+}

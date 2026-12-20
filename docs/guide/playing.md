@@ -60,7 +60,10 @@ Press **L** to open it. What you open goes into it.
 - *File → Open location…* (Ctrl+U) adds the link to the end of the list and plays it
   right away. The rest of the list stays.
 - *File → Playlist file → Save playlist…* (Ctrl+S) saves it as M3U, PLS or XSPF; opening
-  such a file plays it.
+  such a file plays it. Files in the same folder as an M3U playlist, or in folders
+  inside it, are saved without the rest of their path: move the whole folder to another
+  computer and the playlist still works. Playlists from the Android test app open here
+  too; videos in them are found when they lie beside the playlist file.
 
 Shuffle and repeat are buttons in the control bar, and in *Playback → Shuffle & repeat*.
 

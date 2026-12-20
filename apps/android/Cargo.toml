@@ -1,0 +1,33 @@
+[package]
+name = "super-media-player-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Super Media Player for Android (test app)"
+
+# The activity loads this library (AndroidManifest.xml).
+[lib]
+name = "super_media_player"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+online.workspace = true
+# Subtitle files in older encodings: mpv is built without iconv here.
+chardetng = "1.0.0"
+encoding_rs = "0.8.44"
+
+# Everything that draws or plays only builds for Android; on other systems the
+# crate is nearly empty, so `cargo test --workspace` still covers it.
+[target.'cfg(target_os = "android")'.dependencies]
+player-core.workspace = true
+casting.workspace = true
+log.workspace = true
+libloading.workspace = true
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06"] }
+jni = "0.22.4"
+android_logger = { version = "0.15.1", default-features = false }
+
+[build-dependencies]
+slint-build = "1.19.1"

@@ -9,7 +9,10 @@ design notes are in [PLAN.md](../PLAN.md), skins in [SKINS.md](../SKINS.md).
 |---|---|
 | `crates/mpv-sys` | FFI bindings to libmpv, loaded at runtime (no build-time link) |
 | `crates/player-core` | Safe player API: commands, events, OpenGL render context |
+| `crates/online` | Internet radio directory, links and playlist files, for both apps |
+| `crates/casting` | Casting to Chromecast and DLNA devices, for both apps |
 | `apps/desktop` | Desktop app (Slint UI in `ui/`, Rust glue in `src/`) |
+| `apps/android` | Android test app: plays the phone's videos (see [Android](#android-test-app)) |
 | `scripts/` | Development helpers |
 
 ## Building and running (Linux)
@@ -125,12 +128,68 @@ them there for the next release. `scripts/dev-run.sh` uses the same engine,
 and deleting `.devlibs/engine/` goes back to the system's. In the app,
 Tools → Update FFmpeg then reports that FFmpeg travels with the player.
 
+### Android (test app)
+
+`apps/android` is a test version that lists the phone's videos and plays them, internet
+radio stations and links, and playlists of them (ordinary `.m3u8` files, which the
+desktop app opens too).
+The sound goes on when you leave the app, with controls in the notification.
+Swipe up or down over the video for brightness (left side) and volume (right
+side), and left or right to go to another place in it. Subtitles in a file of their own (`.srt`, `.ass`, `.vtt`…) can be opened under
+"Sound and subtitles". The app then keeps a copy for the next time.
+
+The cast button plays on a Chromecast or a DLNA TV in the same Wi-Fi. A device that is
+not found can be added by its address. When the TV can't play a file, the phone
+converts it, which uses more battery. YouTube's sponsor parts can be skipped with a
+button or by themselves (see the settings).
+
+It needs the Android SDK in `~/Android/Sdk` (or `$ANDROID_HOME`), a JDK, gperf, and
+Rust's Android targets:
+
+```sh
+sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;30.0.16248370"
+sudo apt install openjdk-21-jdk-headless gperf nasm ninja-build python3-jinja2
+rustup target add aarch64-linux-android x86_64-linux-android
+scripts/build-engine-android.sh           # once: FFmpeg, its programs + libmpv → .devlibs/engine-android/
+scripts/fetch-python-android.sh           # Python + yt-dlp, for links to YouTube and similar sites
+scripts/build-android.sh                  # dist/super-media-player-<version>-android-arm64-v8a.apk
+scripts/build-android.sh x86_64           # the same for the emulator
+adb install -r dist/super-media-player-*-android-arm64-v8a.apk
+adb logcat -s smp                         # the app's messages
+```
+
+The app gets newer versions of yt-dlp by itself, from its GitHub releases
+(`apps/android/python/update.py`; test it with
+`python3 -I apps/android/python/test_update.py`).
+
+When it starts, and then once a day, the app asks GitHub for a newer release with an
+Android file and offers to download it (`crates/online/src/release.rs`, which the
+desktop app uses too). It can be turned off in the app's settings.
+
+Some YouTube videos need JavaScript. `fetch-python-android.sh` builds QuickJS for it.
+It is slow, so the app uses it only for a video that can't be found without it.
+
+It runs on Android 8.0 and newer. The APK is signed with a test key kept in
+`~/.android/`. Android only updates an installed app with an APK signed by the
+same key. The APK in a release is signed with the release key, which only the
+build machine has. To go from a test APK to a release (or back), uninstall the
+app first; that deletes its settings and playlists.
+
+`scripts/fetch-android-sdk.sh` gets Google's build tools without Android Studio.
+The container has everything else:
+
+```sh
+scripts/in-container.sh "export ANDROID_HOME=/src/.devlibs/android-sdk; scripts/fetch-android-sdk.sh &&
+    scripts/build-engine-android.sh arm64-v8a && scripts/fetch-python-android.sh arm64-v8a &&
+    scripts/build-android.sh arm64-v8a"
+```
+
 ### Releases
 
 Releases are built on a separate build machine with the commands above, and
 published as GitHub releases. The macOS `.dmg` files come from GitHub Actions
 (`.github/workflows/release.yml`), which runs when a version tag
-(`v0.59.0`) is pushed.
+(`v0.59.0`) is pushed. The Android app is in them for arm64 phones and tablets.
 
 ## Tests
 
