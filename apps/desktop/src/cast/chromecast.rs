@@ -172,7 +172,7 @@ fn connect(d: &Device) -> Result<Tls, String> {
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::tls::provider();
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?

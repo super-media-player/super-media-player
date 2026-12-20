@@ -382,6 +382,7 @@ mod tests {
     #[test]
     #[ignore]
     fn asks_sponsorblock() {
+        crate::tls::install();
         assert!(
             fetch("ByhVrrP1QkQ")
                 .unwrap()

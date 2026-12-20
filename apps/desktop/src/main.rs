@@ -54,6 +54,7 @@ mod sponsor;
 mod state;
 mod subsync;
 mod thumbs;
+mod tls;
 mod tools;
 mod transcribe;
 mod video;
@@ -668,6 +669,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .default_filter_or("warn,super_media_player=info,player_core=info"),
     )
     .init();
+    tls::install();
     let args = parse_args();
     let settings = Rc::new(RefCell::new(Settings::load()));
     // One player window: hand the files to the running player and leave.

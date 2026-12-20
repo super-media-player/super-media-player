@@ -1169,6 +1169,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_services() {
+        crate::tls::install();
         let st = search_stations("kiss", "MD").unwrap();
         println!(
             "{} stations; first: {} | {} | {}",

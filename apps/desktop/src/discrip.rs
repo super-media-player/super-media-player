@@ -799,6 +799,7 @@ mod tests {
     #[test]
     #[ignore = "uses this machine's MakeMKV, drive and the network"]
     fn discrip_this_machine() {
+        crate::tls::install();
         let device = std::env::var("SMP_TEST_DISC").unwrap_or("/dev/sr1".into());
         let tool = crate::ripper::tool().expect("no MakeMKV");
         let info = crate::ripper::disc_info(&tool, &device).expect("MakeMKV");
