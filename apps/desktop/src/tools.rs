@@ -384,6 +384,7 @@ mod tests {
     #[test]
     #[ignore = "network"]
     fn downloads_and_verifies_ytdlp() {
+        crate::tls::install();
         let dir = std::env::temp_dir().join(format!("smp-ytdlp-{}", std::process::id()));
         let dest = dir.join(exe_name());
         download_ytdlp_to(&dest).unwrap();

@@ -186,7 +186,7 @@ pub fn listen(on_open: impl Fn(Vec<String>) + Send + 'static) {
 /// the port file).
 #[cfg(not(unix))]
 fn getrandom(buf: &mut [u8]) -> Result<(), ()> {
-    rustls::crypto::ring::default_provider()
+    crate::tls::provider()
         .secure_random
         .fill(buf)
         .map_err(|_| ())
