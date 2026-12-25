@@ -175,7 +175,9 @@ pub enum Property {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlayerEvent {
     Property(Property),
-    StartFile,
+    /// A file starts to open: the `id` of its playlist entry. By the time
+    /// this is handled, mpv may already be at another file.
+    StartFile(i64),
     FileLoaded,
     EndFile {
         reason: EndReason,

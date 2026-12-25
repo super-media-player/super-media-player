@@ -6,6 +6,7 @@
 //! into an OpenGL framebuffer that the UI owns.
 
 mod node;
+pub mod refused;
 mod render;
 mod stream;
 mod types;
@@ -530,7 +531,10 @@ fn event_loop(inner: &Inner, mut on_event: impl FnMut(PlayerEvent)) {
                 on_event(PlayerEvent::Shutdown);
                 return;
             }
-            MPV_EVENT_START_FILE => PlayerEvent::StartFile,
+            MPV_EVENT_START_FILE => {
+                let data = unsafe { &*(ev.data as *const mpv_event_start_file) };
+                PlayerEvent::StartFile(data.playlist_entry_id)
+            }
             MPV_EVENT_FILE_LOADED => PlayerEvent::FileLoaded,
             MPV_EVENT_SEEK => PlayerEvent::Seek,
             MPV_EVENT_PLAYBACK_RESTART => PlayerEvent::PlaybackRestart,

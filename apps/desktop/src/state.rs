@@ -99,11 +99,12 @@ impl UiState {
     pub fn apply(&mut self, ui: &AppWindow, event: PlayerEvent) {
         match event {
             PlayerEvent::Property(p) => self.apply_property(ui, p),
-            PlayerEvent::StartFile => {
+            PlayerEvent::StartFile(entry) => {
                 self.open_failure_hint = self.next_file_hint.take();
                 crate::dvdmenu::file_started(ui, self.player.get_string("path").as_deref());
                 self.ytdl_missing = false;
                 crate::pace::opened(ui, &self.player);
+                crate::reopen::file_started(&self.player, entry);
                 crate::autocrop::file_started();
                 // mpv drops file-local options (our visualizer) per file.
                 self.visual_graph = None;
@@ -117,11 +118,15 @@ impl UiState {
             PlayerEvent::Shutdown => {
                 let _ = slint::quit_event_loop();
             }
-            PlayerEvent::FileLoaded => crate::dvdmenu::file_loaded(&self.player),
+            PlayerEvent::FileLoaded => {
+                crate::dvdmenu::file_loaded(&self.player);
+                crate::reopen::file_loaded(&self.player);
+            }
             PlayerEvent::PlaybackRestart => {
                 crate::cast::player_sought(true);
                 self.disc_retried = false;
                 self.set_opening(ui, false);
+                crate::reopen::playback_started(ui);
             }
             PlayerEvent::EndFile { reason, error } => {
                 self.set_opening(ui, false);
@@ -140,6 +145,9 @@ impl UiState {
                                 ui.invoke_ytdlp_missing(url.into());
                             }
                         });
+                        return;
+                    }
+                    if crate::reopen::file_failed(ui, error.as_deref()) {
                         return;
                     }
                     // A Blu-ray or DVD whose decryption handshake with the
@@ -196,6 +204,7 @@ impl UiState {
                     _ => log::warn!("[{prefix}] {text}"),
                 }
                 crate::scripts::log_line(ui, &level, &prefix, &text);
+                crate::reopen::log_line(ui, &prefix, &text);
                 if let Some(hint) = disc_protection_hint(&prefix, &text) {
                     if prefix == "bd" {
                         log::error!("{}", DISC_PROTECTION_HELP);

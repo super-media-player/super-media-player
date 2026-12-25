@@ -59,7 +59,11 @@ impl Range {
 
     fn update(&mut self, lo: f32, hi: f32) {
         if !self.started {
-            *self = Self { lo, hi: hi.max(lo + Self::MIN), started: true };
+            *self = Self {
+                lo,
+                hi: hi.max(lo + Self::MIN),
+                started: true,
+            };
             return;
         }
         self.hi = (self.hi - Self::CREEP).max(hi);
@@ -118,7 +122,9 @@ impl Overlay {
         let Some(l) = levels.filter(|l| l.len() == BANDS) else {
             return;
         };
-        let (lo, hi) = l.iter().fold((1f32, 0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        let (lo, hi) = l
+            .iter()
+            .fold((1f32, 0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
         self.all.update(lo, hi);
         let mut now = [0.0; BANDS];
         for (n, &v) in now.iter_mut().zip(l) {
@@ -197,7 +203,14 @@ impl Overlay {
         for (i, f) in self.frames.iter().enumerate() {
             if f.beat > 0.0 {
                 let a = f.beat * lane * 0.42;
-                let _ = write!(beats, "M{} {:.1} L{} {:.1} ", self.x(i), cy - a, self.x(i), cy + a);
+                let _ = write!(
+                    beats,
+                    "M{} {:.1} L{} {:.1} ",
+                    self.x(i),
+                    cy - a,
+                    self.x(i),
+                    cy + a
+                );
             }
         }
         [
@@ -322,7 +335,13 @@ impl Overlay {
         if total <= 1e-3 {
             return 0.4;
         }
-        let centre: f32 = self.ring.iter().enumerate().map(|(i, v)| i as f32 * v).sum::<f32>() / total;
+        let centre: f32 = self
+            .ring
+            .iter()
+            .enumerate()
+            .map(|(i, v)| i as f32 * v)
+            .sum::<f32>()
+            / total;
         ((centre - 7.5) / 5.0).clamp(0.0, 1.0)
     }
 
@@ -385,7 +404,13 @@ mod tests {
             o.tick(Some(&loud(0..5, 0.9)), None, 0.0);
         }
         let f = *o.frames.back().unwrap();
-        assert!(f.bass > 0.8 && f.voice < 0.35 && f.bright < 0.35, "{} {} {}", f.bass, f.voice, f.bright);
+        assert!(
+            f.bass > 0.8 && f.voice < 0.35 && f.bright < 0.35,
+            "{} {} {}",
+            f.bass,
+            f.voice,
+            f.bright
+        );
         let [bass, voice, bright, beats] = o.ribbons(75.0);
         assert!(bass.starts_with("M220 ") && bass.ends_with('Z'), "{bass}");
         assert!(!voice.is_empty() && !bright.is_empty());
@@ -423,7 +448,12 @@ mod tests {
         for _ in 0..200 {
             r.update(0.0, 0.2);
         }
-        assert!(r.scale(0.2) > 0.95 && r.scale(0.0) < 0.05, "{} {}", r.lo, r.hi);
+        assert!(
+            r.scale(0.2) > 0.95 && r.scale(0.0) < 0.05,
+            "{} {}",
+            r.lo,
+            r.hi
+        );
     }
 
     #[test]

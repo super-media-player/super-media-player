@@ -20,6 +20,7 @@ it, often with a button or a command to copy.
 | A file stays at "Opening…" or never starts, and you use scripts | A script may be stuck: switch it off in *Settings → Scripts*, then restart |
 | The window looks blurry on a scaled screen | Set the same option to *Wayland* |
 | YouTube stopped working | *Tools → Setup & updates → Install / update yt-dlp* |
+| A YouTube live stream that has just ended hangs, or plays only its last seconds | YouTube is still preparing the recording: try again in a few hours |
 | A radio station doesn't start | Stations come and go: search for another entry of the same station |
 | "Nothing found" when searching radio | The country box is set: empty it |
 | A DVD doesn't play | *Tools → Setup & updates → System check*: DVD decryption (libdvdcss) must be there |

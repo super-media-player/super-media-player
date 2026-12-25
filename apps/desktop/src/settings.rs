@@ -565,7 +565,9 @@ pub const VIEW_MODES: &[&str] = &["player", "compact", "classic", "silver"];
 
 /// What can run over the music visual (settings `music_overlay`), in the
 /// order of the menus.
-pub const OVERLAYS: &[&str] = &["off", "pulse", "ribbons", "melody", "heatmap", "ring", "lamps"];
+pub const OVERLAYS: &[&str] = &[
+    "off", "pulse", "ribbons", "melody", "heatmap", "ring", "lamps",
+];
 
 pub const VISUALIZERS: &[&str] = &[
     "disc",

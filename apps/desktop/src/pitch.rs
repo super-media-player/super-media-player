@@ -42,12 +42,7 @@ impl Track {
         // Two of the last three agree (within a semitone): that note.
         let agree = |a: Note, b: Note| (a.midi - b.midi).abs() <= 1.0;
         let voted = pick
-            .filter(|p| {
-                self.recent[..2]
-                    .iter()
-                    .flatten()
-                    .any(|q| agree(*p, *q))
-            })
+            .filter(|p| self.recent[..2].iter().flatten().any(|q| agree(*p, *q)))
             .or_else(|| match self.recent {
                 [Some(a), Some(b), _] if agree(a, b) => Some(b),
                 _ => None,
@@ -132,7 +127,11 @@ pub fn name(midi: f32) -> String {
         "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
     ];
     let m = midi.round() as i32;
-    format!("{}{}", NAMES[m.rem_euclid(12) as usize], m.div_euclid(12) - 1)
+    format!(
+        "{}{}",
+        NAMES[m.rem_euclid(12) as usize],
+        m.div_euclid(12) - 1
+    )
 }
 
 #[cfg(test)]

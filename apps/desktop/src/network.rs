@@ -417,7 +417,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn description_names_the_content_directory() {
         let xml = r#"<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><device>

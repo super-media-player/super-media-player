@@ -41,6 +41,10 @@ packages include it. If it is missing, the player offers to install it. It updat
 once a week; if a site stops working, use *Tools → Setup & updates → Install / update
 yt-dlp*.
 
+Sites sometimes refuse the sound or the picture of a video. The player then opens the link
+again by itself, up to two times, and goes on where it was. If the site still refuses, a
+message says so; try again later.
+
 Choose the highest quality to use in *Settings → Online*.
 
 ### Skip the sponsors
