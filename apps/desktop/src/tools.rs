@@ -65,6 +65,19 @@ pub fn find_ytdlp() -> Option<PathBuf> {
     candidates.into_iter().find(|p| is_executable(p))
 }
 
+/// QuickJS, which runs the JavaScript of YouTube's pages for yt-dlp: the one
+/// next to the program (the packages bundle it), or one on PATH.
+pub fn find_quickjs() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "qjs.exe" } else { "qjs" };
+    let exe = std::env::current_exe().ok();
+    let beside = exe.as_deref().and_then(Path::parent).map(|d| d.join(name));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    beside
+        .into_iter()
+        .chain(std::env::split_paths(&path).map(|d| d.join(name)))
+        .find(|p| is_executable(p))
+}
+
 fn is_executable(p: &Path) -> bool {
     #[cfg(unix)]
     {

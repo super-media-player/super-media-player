@@ -94,6 +94,10 @@ The Linux packages also bundle:
   the release's SHA-256 list) for YouTube and ~1800 other sites. The player
   keeps it current by itself (weekly check, Settings → Update automatically)
   and can update it from Settings; set `SMP_NO_YTDLP=1` to leave it out.
+- [QuickJS](https://github.com/quickjs-ng/quickjs) (`qjs`, pinned in
+  `scripts/fetch-quickjs.sh`, SHA-256 checked), also in the Windows and macOS
+  packages. yt-dlp uses it for the YouTube videos that need JavaScript. It adds
+  over ten seconds, so the player tries without it first.
 - The disc decryption libraries libbluray and libdvdread load at runtime:
   libaacs, libbdplus and libdvdcss, so discs play on machines that have none
   of them installed. The build machine needs libdvdcss (see above); the script

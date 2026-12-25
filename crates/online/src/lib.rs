@@ -6,6 +6,7 @@
 
 use serde_json::Value;
 
+pub mod javascript;
 pub mod playlist;
 pub mod release;
 pub mod sponsor;

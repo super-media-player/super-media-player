@@ -1,5 +1,6 @@
 //! Opens an online video again when the site refused its sound or picture
-//! (see [`player_core::refused`]).
+//! (see [`player_core::refused`]), and with JavaScript when it can't be opened
+//! without (see [`online::javascript`]).
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -10,10 +11,15 @@ use player_core::refused::{
 use player_core::{Player, Seek};
 use slint::{ComponentHandle, Timer};
 
-use crate::{AppWindow, cast, with_player};
+use online::javascript;
+
+use crate::{AppWindow, cast, tools, with_player};
 
 /// Lets mpv finish with a file that failed as a whole.
 const AFTER_FAILURE: Duration = Duration::from_millis(300);
+/// A livestream that just ended is opened with JavaScript from this try on:
+/// that takes longer, but YouTube then keeps sending it.
+const TRY_JAVASCRIPT: u32 = 2;
 
 #[derive(Default)]
 struct State {
@@ -35,6 +41,10 @@ struct State {
     reopening: Option<(i64, f64)>,
     /// Where to go on once the file is open (0: at the start).
     go_on_at: f64,
+    /// What yt-dlp said about it.
+    problem: String,
+    /// It is opened, or on its way to be, with JavaScript.
+    javascript: bool,
 }
 
 impl State {
@@ -46,7 +56,9 @@ impl State {
             // Not when mpv starts the next file before the failed one is
             // opened again.
             self.tries = 0;
+            self.javascript = false;
         }
+        self.problem.clear();
         self.entry = entry;
         self.online = online;
         self.refused = false;
@@ -62,6 +74,17 @@ impl State {
             self.tries = 0;
         }
         self.try_up_to(MAX_TRIES_PIECES, self.at)
+    }
+
+    /// The link can't be opened. True when JavaScript may change that, and
+    /// wasn't tried yet.
+    fn try_javascript(&mut self, link: &str) -> bool {
+        if !self.online || self.javascript || !javascript::may_help(link, &self.problem) {
+            return false;
+        }
+        self.javascript = true;
+        self.reopening = Some((self.entry, 0.0));
+        true
     }
 
     /// Count one more try; false when there were enough.
@@ -84,7 +107,7 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::default();
 }
 
-fn online(path: &str) -> bool {
+fn is_link(path: &str) -> bool {
     path.starts_with("https://") || path.starts_with("http://")
 }
 
@@ -92,8 +115,15 @@ fn online(path: &str) -> bool {
 pub fn file_started(player: &Player, entry: i64) {
     let link = place(player, entry)
         .and_then(|i| player.get_string(&format!("playlist/{i}/filename")))
-        .is_some_and(|f| online(&f));
-    STATE.with_borrow_mut(|s| s.started(entry, link));
+        .is_some_and(|f| is_link(&f));
+    let left = STATE.with_borrow_mut(|s| {
+        let before = s.javascript;
+        s.started(entry, link);
+        before && !s.javascript
+    });
+    if left {
+        use_javascript(player, false);
+    }
 }
 
 /// Where in the playlist an entry is now.
@@ -102,8 +132,34 @@ fn place(player: &Player, entry: i64) -> Option<usize> {
     (0..count).find(|i| player.get_double(&format!("playlist/{i}/id")) == Some(entry as f64))
 }
 
+/// Have yt-dlp use JavaScript for the links opened from now on, or not.
+fn use_javascript(player: &Player, on: bool) {
+    let result = match tools::find_quickjs().filter(|_| on) {
+        Some(program) => player.command(&[
+            "change-list",
+            "ytdl-raw-options",
+            "append",
+            &format!("js-runtimes={}", javascript::quickjs(&program)),
+        ]),
+        None => player.command(&["change-list", "ytdl-raw-options", "remove", "js-runtimes"]),
+    };
+    if let Err(e) = result {
+        log::warn!("{e}");
+    }
+}
+
+/// For another player that is to open the same link: the option for mpv's
+/// `ytdl-raw-options`, when it only opened with JavaScript.
+pub fn raw_option() -> Option<String> {
+    let program = tools::find_quickjs().filter(|_| STATE.with_borrow(|s| s.javascript))?;
+    Some(javascript::raw_option(&javascript::quickjs(&program)))
+}
+
 /// The file is open: go on where the refused one was.
 pub fn file_loaded(player: &Player) {
+    if STATE.with_borrow(|s| s.javascript) {
+        use_javascript(player, false);
+    }
     let pieces = STATE.with_borrow(|s| s.online) && in_pieces(player);
     let at = STATE.with_borrow_mut(|s| {
         s.pieces = pieces.then(Instant::now);
@@ -132,6 +188,9 @@ pub fn playback_started(ui: &AppWindow) {
 
 /// One line of mpv's log.
 pub fn log_line(ui: &AppWindow, prefix: &str, text: &str) {
+    if prefix == "ytdl_hook" {
+        STATE.with_borrow_mut(|s| s.problem.push_str(text));
+    }
     if !is_refusal(prefix, text) {
         return;
     }
@@ -157,6 +216,21 @@ fn piece_refused(ui: &AppWindow, since: Instant) {
         s.piece_refused(since)
     });
     if again {
+        let slow = tools::find_quickjs().is_some()
+            && STATE.with_borrow_mut(|s| {
+                s.javascript = s.tries >= TRY_JAVASCRIPT;
+                s.javascript
+            });
+        if slow {
+            log::warn!("the site refused a piece again: opening the link with JavaScript");
+            ui.set_toast(
+                "The site stopped sending the video again. Trying another way: this can take \
+                 20 seconds…"
+                    .into(),
+            );
+            reopen_after(Duration::ZERO);
+            return;
+        }
         log::warn!("the site refused a piece: opening the link again");
         ui.set_toast("The site stopped sending the video. Opening it again…".into());
         reopen_after(Duration::ZERO);
@@ -167,15 +241,29 @@ fn piece_refused(ui: &AppWindow, since: Instant) {
 }
 
 /// The file ended with an error. True when it is opened again.
-pub fn file_failed(ui: &AppWindow, error: Option<&str>) -> bool {
+pub fn file_failed(ui: &AppWindow, player: &Player, error: Option<&str>) -> bool {
+    if STATE.with_borrow(|s| s.javascript) {
+        use_javascript(player, false);
+    }
     let nothing = nothing_played(error);
     let again = STATE.with_borrow_mut(|s| nothing && s.online && s.try_again(0.0));
     if again {
         log::warn!("the site refused the video: opening the link again");
         ui.set_toast("The site refused the video. Opening it again…".into());
         reopen_after(AFTER_FAILURE);
+        return true;
     }
-    again
+    let entry = STATE.with_borrow(|s| s.entry);
+    let link = place(player, entry)
+        .and_then(|i| player.get_string(&format!("playlist/{i}/filename")))
+        .unwrap_or_default();
+    if tools::find_quickjs().is_some() && STATE.with_borrow_mut(|s| s.try_javascript(&link)) {
+        log::warn!("the link didn't open: once more with JavaScript");
+        ui.set_toast("Trying another way to open the video. This can take 20 seconds…".into());
+        reopen_after(AFTER_FAILURE);
+        return true;
+    }
+    false
 }
 
 fn look_soon(ui: &AppWindow) {
@@ -217,9 +305,11 @@ fn reopen_after(delay: Duration) {
             return;
         };
         with_player(|p| {
+            use_javascript(p, STATE.with_borrow(|s| s.javascript));
             // Not in the list any more: the user chose something else.
             let opened = place(p, entry).is_some_and(|i| p.play_index(i).is_ok());
             if !opened {
+                use_javascript(p, false);
                 STATE.with_borrow_mut(|s| s.reopening = None);
             }
         });
@@ -232,9 +322,25 @@ mod tests {
 
     #[test]
     fn knows_a_link() {
-        assert!(online("https://a.example/watch?v=1"));
-        assert!(!online("edl://%7%cdda://,start=0,length=1"));
-        assert!(!online("/home/me/film.mkv"));
+        assert!(is_link("https://a.example/watch?v=1"));
+        assert!(!is_link("edl://%7%cdda://,start=0,length=1"));
+        assert!(!is_link("/home/me/film.mkv"));
+    }
+
+    #[test]
+    fn javascript_once() {
+        let link = "https://www.youtube.com/watch?v=x";
+        let mut s = State::default();
+        s.started(1, true);
+        assert!(!s.try_javascript("https://vimeo.com/1"));
+        assert!(s.try_javascript(link));
+        s.started(1, true);
+        assert!(s.javascript && !s.try_javascript(link));
+        // Another one, and one that has other troubles.
+        s.started(2, true);
+        assert!(!s.javascript);
+        s.problem.push_str("ERROR: [youtube] x: Private video");
+        assert!(!s.try_javascript(link));
     }
 
     #[test]

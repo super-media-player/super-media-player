@@ -916,6 +916,9 @@ fn gather(ui: &AppWindow, p: &Player, s: &Settings, path: &str) -> Source {
         if let Some(o) = p.get_string("script-opts").filter(|o| !o.is_empty()) {
             site.push(("script-opts".to_owned(), o));
         }
+        if let Some(o) = crate::reopen::raw_option() {
+            site.push(("ytdl-raw-options".to_owned(), o));
+        }
     }
     let art = (!path.contains("://"))
         .then(|| crate::musicinfo::find_local_cover(path))

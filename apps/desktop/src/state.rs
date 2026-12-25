@@ -152,7 +152,7 @@ impl UiState {
                         });
                         return;
                     }
-                    if crate::reopen::file_failed(ui, error.as_deref()) {
+                    if crate::reopen::file_failed(ui, &self.player, error.as_deref()) {
                         return;
                     }
                     // A Blu-ray or DVD whose decryption handshake with the

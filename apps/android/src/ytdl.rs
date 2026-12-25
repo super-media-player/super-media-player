@@ -113,9 +113,9 @@ pub fn javascript(program: &Path) -> Option<String> {
         log::warn!("no JavaScript in this package");
         return None;
     }
-    let value = format!("quickjs:{}", file.display());
-    // With its length: the path may have signs that mean something to mpv.
-    Some(format!("js-runtimes=%{}%{value}", value.len()))
+    Some(online::javascript::raw_option(
+        &online::javascript::quickjs(&file),
+    ))
 }
 
 /// Set up what yt-dlp needs to run, and give the program for mpv. Call it

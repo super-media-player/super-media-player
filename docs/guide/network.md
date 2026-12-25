@@ -49,6 +49,9 @@ A YouTube live stream that has just ended plays from its start too, before YouTu
 finished the recording. YouTube sometimes stops sending such a video: the player then opens
 it again and goes on where it was, which takes a few seconds.
 
+A few YouTube videos only open in a slower way. The player tries that by itself when the
+quick way fails. It can take 20 seconds, and a message says so.
+
 Choose the highest quality to use in *Settings → Online*.
 
 ### Skip the sponsors

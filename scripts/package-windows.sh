@@ -7,7 +7,8 @@
 #
 # Bundled: libmpv with its FFmpeg (shinchiro's mpv-winbuild, pinned below and
 # checked against its SHA-256) and yt-dlp.exe (checked against the release's
-# checksum list; SMP_NO_YTDLP=1 leaves it out).
+# checksum list; SMP_NO_YTDLP=1 leaves it out) with QuickJS, for the YouTube
+# videos that need JavaScript.
 #
 # Windows has no copy-protected DVD / Blu-ray decryption here, and audio CDs
 # and drive detection beyond drive letters are Linux-only so far.
@@ -57,6 +58,7 @@ if [[ -z "${SMP_NO_YTDLP:-}" ]]; then
         echo "$want  $cache/yt-dlp.exe" | sha256sum -c --quiet
     fi
     cp "$cache/yt-dlp.exe" "$stage/"
+    scripts/fetch-quickjs.sh windows-x86_64.exe "$stage/qjs.exe"
 fi
 
 # The icon, from the SVG: PNGs of the usual sizes packed into one .ico.
