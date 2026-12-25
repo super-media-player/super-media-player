@@ -185,6 +185,9 @@ pub enum PlayerEvent {
     },
     Seek,
     PlaybackRestart,
+    /// A livestream that just ended, which can't be played well until the
+    /// site has made a normal video of it.
+    UnfinishedRecording,
     Log {
         level: String,
         prefix: String,

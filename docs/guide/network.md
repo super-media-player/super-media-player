@@ -45,6 +45,10 @@ Sites sometimes refuse the sound or the picture of a video. The player then open
 again by itself, up to two times, and goes on where it was. If the site still refuses, a
 message says so; try again later.
 
+A YouTube live stream that has just ended plays from its start too, before YouTube has
+finished the recording. YouTube sometimes stops sending such a video: the player then opens
+it again and goes on where it was, which takes a few seconds.
+
 Choose the highest quality to use in *Settings → Online*.
 
 ### Skip the sponsors

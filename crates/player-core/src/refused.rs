@@ -12,6 +12,13 @@ use crate::Player;
 
 /// Times a link is opened again before giving up.
 pub const MAX_TRIES: u32 = 2;
+/// The same for a video in pieces ([`in_pieces`]). YouTube stops sending some
+/// of them after about 30 seconds, for all their addresses at once, so new
+/// addresses may be of that kind again.
+pub const MAX_TRIES_PIECES: u32 = 5;
+/// A video in pieces that got this far had good addresses: the tries count
+/// anew.
+pub const LASTED: Duration = Duration::from_secs(60);
 /// How long after a refusal, with the rest playing, to look at what is
 /// missing.
 pub const SETTLE: Duration = Duration::from_millis(1500);
@@ -26,6 +33,14 @@ pub fn is_refusal(prefix: &str, text: &str) -> bool {
 /// every stream was refused.
 pub fn nothing_played(error: Option<&str>) -> bool {
     error.is_some_and(|e| e.contains("no audio or video data"))
+}
+
+/// The playing file is a livestream that just ended, put together from its
+/// pieces. When one is refused, mpv plays none of those after it.
+pub fn in_pieces(player: &Player) -> bool {
+    player
+        .get_string("stream-open-filename")
+        .is_some_and(|s| s.starts_with("edl://") && s.contains("edl://!mp4_dash;"))
 }
 
 /// What a selected track of the playing file should have by now, but hasn't:
