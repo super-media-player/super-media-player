@@ -24,7 +24,8 @@
 #     (libaacs, libbdplus, and libdvdcss when the build machine has it; set
 #     SMP_NO_DVDCSS=1 to leave libdvdcss out where its use isn't allowed);
 #   - yt-dlp's standalone build, checked against the release's SHA-256 list,
-#     so YouTube and similar links work out of the box (SMP_NO_YTDLP=1 skips it).
+#     so YouTube and similar links work out of the box (SMP_NO_YTDLP=1 skips it),
+#     and QuickJS, for the YouTube videos that need JavaScript.
 #
 # Build machine needs: Rust, patchelf, dpkg-deb, curl, and libmpv: the newer
 # engine built by scripts/build-engine.sh (FFmpeg + libmpv from source, used
@@ -193,6 +194,7 @@ if [[ -z "${SMP_NO_YTDLP:-}" ]]; then
         fi
         install -m 755 "$cache/$asset" "$app/yt-dlp"
         echo "    yt-dlp $("$app/yt-dlp" --version 2>/dev/null || echo '?')"
+        scripts/fetch-quickjs.sh "linux-$arch" "$app/qjs"
     else
         echo "    note: no standalone yt-dlp for $arch, not bundled"
     fi
@@ -233,7 +235,7 @@ fi
 mkdir -p "$dest" "$apps" "$icons" "$bin"
 rm -rf "$dest/milkdrop" "$dest/whisper"
 cp -r "$src/super-media-player" "$src/lib" "$dest/"
-[[ -e "$src/yt-dlp" ]] && cp "$src/yt-dlp" "$dest/"
+for f in yt-dlp qjs; do [[ -e "$src/$f" ]] && cp "$src/$f" "$dest/"; done
 for d in milkdrop whisper; do [[ -d "$src/$d" ]] && cp -r "$src/$d" "$dest/"; done
 cp "$src/share/icons/hicolor/scalable/apps/super-media-player.svg" "$icons/"
 sed "s|^Exec=super-media-player|Exec=$dest/super-media-player|" \
@@ -255,7 +257,7 @@ echo "==> $tarball ($(du -h "$tarball" | cut -f1))"
 deb="$stage/deb"
 mkdir -p "$deb/DEBIAN" "$deb/opt/super-media-player" "$deb/usr/bin" "$deb/usr/share"
 cp -r "$app/super-media-player" "$app/lib" "$deb/opt/super-media-player/"
-[[ -e "$app/yt-dlp" ]] && cp "$app/yt-dlp" "$deb/opt/super-media-player/"
+for f in yt-dlp qjs; do [[ -e "$app/$f" ]] && cp "$app/$f" "$deb/opt/super-media-player/"; done
 for d in milkdrop whisper; do [[ -d "$app/$d" ]] && cp -r "$app/$d" "$deb/opt/super-media-player/"; done
 cp -r "$app/share/applications" "$app/share/icons" "$deb/usr/share/"
 ln -s /opt/super-media-player/super-media-player "$deb/usr/bin/super-media-player"
@@ -373,6 +375,7 @@ echo "    DVD decryption (libdvdcss):   $(has lib/libdvdcss.so.2)"
 echo "    Blu-ray AACS (libaacs):       $(has lib/libaacs.so.0)"
 echo "    Blu-ray BD+ (libbdplus):      $(has lib/libbdplus.so.0)"
 echo "    Online video (yt-dlp):        $(has yt-dlp)"
+echo "    JavaScript for it (QuickJS):  $(has qjs)"
 echo "    Audio CD reading (cdparanoia): $(has lib/libcdio_paranoia.so.2)"
 echo "    Intro detection (chromaprint): $(has lib/libchromaprint.so.1)"
 echo "    MilkDrop (libprojectM):       $(has lib/libprojectM-4.so.4)"

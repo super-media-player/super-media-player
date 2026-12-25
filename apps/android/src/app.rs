@@ -1091,7 +1091,7 @@ impl App {
         };
         let started = self.current.borrow().started;
         let url = match &mut *self.stream.borrow_mut() {
-            Some(s) if !started && tracks::javascript_may_help(&s.station.url, &s.problem) => {
+            Some(s) if !started && online::javascript::may_help(&s.station.url, &s.problem) => {
                 if s.slow {
                     // It did not help either.
                     self.use_javascript("");

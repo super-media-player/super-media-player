@@ -6,7 +6,8 @@
 # libmpv and everything it links to come from Homebrew (`brew install mpv
 # dylibbundler librsvg`) and are copied into the app with dylibbundler, so the
 # Mac it goes to needs nothing installed. yt-dlp's macOS build is bundled too
-# (checked against the release's checksum list; SMP_NO_YTDLP=1 leaves it out).
+# (checked against the release's checksum list; SMP_NO_YTDLP=1 leaves it out),
+# with QuickJS for the YouTube videos that need JavaScript.
 #
 # The app is not signed with an Apple Developer ID: the first start needs a
 # right-click → Open (or System Settings → Privacy & Security → Open Anyway).
@@ -49,6 +50,7 @@ if [[ -z "${SMP_NO_YTDLP:-}" ]]; then
     curl -fsSL -o "$app/Contents/MacOS/yt-dlp" "$rel/yt-dlp_macos"
     echo "$want  $app/Contents/MacOS/yt-dlp" | shasum -a 256 -c --quiet
     chmod 755 "$app/Contents/MacOS/yt-dlp"
+    scripts/fetch-quickjs.sh "darwin-$arch" "$app/Contents/MacOS/qjs"
 fi
 
 echo "==> icon"

@@ -104,32 +104,6 @@ pub fn ytdl_problem(message: &str) -> Option<&'static str> {
     })
 }
 
-/// YouTube hides some videos behind JavaScript. `problem` is yt-dlp's message
-/// from the quick way without it. When that names another reason, JavaScript
-/// changes nothing.
-pub fn javascript_may_help(url: &str, problem: &str) -> bool {
-    let host = online::host(url).to_lowercase();
-    let youtube = ["youtube.com", "youtu.be"]
-        .iter()
-        .any(|site| host == *site || host.ends_with(&format!(".{site}")));
-    let other_reason = [
-        "not a bot",
-        "Private video",
-        "confirm your age",
-        "available in your country",
-        "geo restrict",
-        "Unsupported URL",
-        "resolve",
-        "timed out",
-        "Network is unreachable",
-        "has been removed",
-        "account associated with this video",
-    ]
-    .iter()
-    .any(|words| problem.contains(words));
-    youtube && !other_reason
-}
-
 /// Sites whose links lead to a page, not to the video: only yt-dlp finds it.
 pub fn needs_ytdl(url: &str) -> bool {
     let host = online::host(url).to_lowercase();
@@ -168,21 +142,6 @@ mod tests {
         let bot = "ERROR: [youtube] x: Sign in to confirm you’re not a bot. This helps";
         assert!(ytdl_problem(bot).unwrap().contains("robot"));
         assert!(ytdl_problem("ERROR: something new").is_some());
-    }
-
-    #[test]
-    fn when_javascript_helps() {
-        let video = "https://www.youtube.com/watch?v=x";
-        // The address was refused, and yt-dlp had nothing to say.
-        assert!(javascript_may_help(video, ""));
-        let formats = "ERROR: [youtube] x: Requested format is not available";
-        assert!(javascript_may_help(video, formats));
-        assert!(javascript_may_help("https://youtu.be/x", formats));
-        assert!(!javascript_may_help("https://vimeo.com/1", formats));
-        let bot = "ERROR: [youtube] x: Sign in to confirm you’re not a bot. This helps";
-        assert!(!javascript_may_help(video, bot));
-        let offline = "ERROR: Failed to resolve 'www.youtube.com'";
-        assert!(!javascript_may_help(video, offline));
     }
 
     #[test]
