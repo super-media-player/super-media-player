@@ -204,12 +204,37 @@ const ACTIONS: &[(&str, &str, &str, &str)] = &[
     ),
     ("vis-8", "Music visual: none", "visualizer", ""),
     ("overlay-0", "Music overlay: off", "pulse line beat", ""),
-    ("overlay-1", "Music overlay: pulse line", "beat heartbeat", ""),
+    (
+        "overlay-1",
+        "Music overlay: pulse line",
+        "beat heartbeat",
+        "",
+    ),
     ("overlay-2", "Music overlay: ribbons", "bass voice beat", ""),
-    ("overlay-3", "Music overlay: melody trail", "notes pitch voice bass", ""),
-    ("overlay-4", "Music overlay: heat map", "spectrogram sound", ""),
-    ("overlay-5", "Music overlay: ring", "artist picture beat", ""),
-    ("overlay-6", "Music overlay: part lamps", "kick bass voice snare cymbals bpm tempo", ""),
+    (
+        "overlay-3",
+        "Music overlay: melody trail",
+        "notes pitch voice bass",
+        "",
+    ),
+    (
+        "overlay-4",
+        "Music overlay: heat map",
+        "spectrogram sound",
+        "",
+    ),
+    (
+        "overlay-5",
+        "Music overlay: ring",
+        "artist picture beat",
+        "",
+    ),
+    (
+        "overlay-6",
+        "Music overlay: part lamps",
+        "kick bass voice snare cymbals bpm tempo",
+        "",
+    ),
     (
         "milkdrop-next",
         "Next MilkDrop preset",
@@ -727,9 +752,11 @@ mod tests {
         let body = &src[src.find("fn run(").unwrap()..src.find("#[cfg(test)]").unwrap()];
         for (id, ..) in ACTIONS {
             let handled = body.contains(&format!("\"{id}\""))
-                || ["speed-", "vis-", "overlay-", "enhance-", "tonemap-", "sleep-", "seek"]
-                    .iter()
-                    .any(|p| id.starts_with(p));
+                || [
+                    "speed-", "vis-", "overlay-", "enhance-", "tonemap-", "sleep-", "seek",
+                ]
+                .iter()
+                .any(|p| id.starts_with(p));
             assert!(handled, "{id}");
         }
     }

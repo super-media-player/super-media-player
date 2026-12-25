@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use online::Station;
 use online::release::{self, Release};
+use player_core::refused;
 use player_core::{
     EndReason, LoadMode, Player, PlayerConfig, PlayerEvent, Property, Seek, Track, TrackKind,
 };
@@ -77,10 +78,23 @@ struct Stream {
     tries: usize,
     /// The slow way with JavaScript was tried for this one.
     slow: bool,
+    /// It has begun to play since it was last opened.
+    playing: bool,
+    /// The site refused one of its parts; which one isn't known yet.
+    refused: bool,
+    /// How often it was opened again because of that.
+    reopened: u32,
 }
 
 /// The end of the name of this app's file in a release.
 const PACKAGE: &str = "-android-arm64-v8a.apk";
+
+/// A part of the online video was refused: see in a moment which one.
+fn look_for_missing() {
+    slint::Timer::single_shot(refused::SETTLE, || {
+        with_app(|app| app.look_what_is_missing());
+    });
+}
 
 /// Whether this track came from that subtitle file.
 fn is_kept(track: &Track, file: &Path) -> bool {
@@ -418,6 +432,9 @@ pub fn play_opened() {
             problem: String::new(),
             tries: 0,
             slow: app.slow.get(),
+            playing: false,
+            refused: false,
+            reopened: 0,
         }));
         app.ui.set_error("".into());
         app.ui.set_video_title(opened.name.as_str().into());
@@ -882,13 +899,23 @@ impl App {
                 }
                 self.worked();
                 self.tell_android(true);
+                if self.current.borrow().started
+                    && let Some(stream) = &mut *self.stream.borrow_mut()
+                {
+                    stream.playing = true;
+                    if stream.refused {
+                        look_for_missing();
+                    }
+                }
             }
             PlayerEvent::EndFile { reason, error } => {
                 if matches!(reason, EndReason::Error | EndReason::Eof) && self.cast_lost() {
                     log::info!("cast: closed here: {}", error.unwrap_or_default());
                     return;
                 }
-                if reason == EndReason::Error && self.slow_way() {
+                if reason == EndReason::Error
+                    && (self.slow_way() || self.all_refused(error.as_deref()))
+                {
                     return;
                 }
                 // Sites change: maybe a newer yt-dlp finds the video.
@@ -942,6 +969,15 @@ impl App {
                     && let Some(stream) = &mut *self.stream.borrow_mut()
                 {
                     stream.problem.push_str(&text);
+                }
+                if refused::is_refusal(&prefix, &text)
+                    && let Some(stream) = &mut *self.stream.borrow_mut()
+                {
+                    stream.refused = true;
+                    // While it still opens, PlaybackRestart does this.
+                    if stream.playing {
+                        look_for_missing();
+                    }
                 }
             }
             _ => {}
@@ -1070,6 +1106,71 @@ impl App {
         true
     }
 
+    /// Nothing of an online video could be played. True when it is opened
+    /// again, because the site refused it.
+    fn all_refused(&self, error: Option<&str>) -> bool {
+        // Without a window a video that has no sound ends the same way.
+        let refused = |s: &Stream| s.refused || !self.restart_video.get();
+        if !refused::nothing_played(error) || !self.stream.borrow().as_ref().is_some_and(refused) {
+            return false;
+        }
+        let start = self.positions.borrow().get(&self.current.borrow().key);
+        self.open_again("video", start)
+    }
+
+    /// The site refused a part of the online video that plays: open it again
+    /// when that is its sound or its picture.
+    fn look_what_is_missing(&self) {
+        match &mut *self.stream.borrow_mut() {
+            Some(s) if s.refused && s.playing => s.refused = false,
+            _ => return,
+        }
+        // The TV gets its own.
+        if self.casting() {
+            return;
+        }
+        let Some(what) = refused::missing(&self.player) else {
+            return;
+        };
+        let at = self.player.get_double("time-pos").filter(|t| *t > 1.0);
+        if !self.open_again(what, at) {
+            log::warn!("the site keeps refusing the {what}");
+            let text = format!("The site doesn't send the {what} of this video. Try again later");
+            self.message(&text, 6000);
+        }
+    }
+
+    /// Open an online video again, for new addresses. False when that was done
+    /// often enough.
+    fn open_again(&self, refused: &str, start: Option<f64>) -> bool {
+        let url = match &mut *self.stream.borrow_mut() {
+            Some(s) if s.reopened < refused::MAX_TRIES => {
+                s.reopened += 1;
+                s.refused = false;
+                s.playing = false;
+                s.station.url.clone()
+            }
+            _ => return false,
+        };
+        log::warn!("the site refused the {refused}: opening the link again");
+        self.message(
+            &format!("The site refused the {refused}. Opening it again…"),
+            4000,
+        );
+        self.ui.set_connecting(true);
+        self.current.borrow_mut().started = false;
+        let result = match start {
+            Some(t) => self
+                .player
+                .load_with(&url, &[("start", &format!("{t:.1}"))]),
+            None => self.player.load(&url, LoadMode::Replace),
+        };
+        if let Err(e) = result {
+            self.fail(&e.to_string());
+        }
+        true
+    }
+
     /// `option` is empty for the quick way.
     fn use_javascript(&self, option: &str) {
         self.slow.set(!option.is_empty());
@@ -1083,6 +1184,8 @@ impl App {
         let url = match &mut *self.stream.borrow_mut() {
             Some(stream) => {
                 stream.live = None;
+                stream.playing = false;
+                stream.refused = false;
                 stream.station.url.clone()
             }
             None => return,

@@ -135,7 +135,11 @@ fn title_bottom(ui: &AppWindow) -> f64 {
     let window = ui.window();
     let scale = window.scale_factor() as f64;
     let menu = (window.size().height as f64 - ui.get_content_height() as f64 * scale).max(0.0);
-    if ui.get_s_view_mode() != 0 { 0.0 } else { 56.0 * scale + menu }
+    if ui.get_s_view_mode() != 0 {
+        0.0
+    } else {
+        56.0 * scale + menu
+    }
 }
 
 /// `osd-margin-x`, `osd-margin-y` for mpv drawing only `rect`: text that
@@ -143,7 +147,10 @@ fn title_bottom(ui: &AppWindow) -> f64 {
 /// its drawing area were 720 high.
 fn osd_margins(ui: &AppWindow, (_, y, _, h): (i32, i32, i32, i32)) -> [i32; 2] {
     let title = (title_bottom(ui) - y as f64).max(0.0);
-    [25, (title / h as f64 * 720.0 + 10.0).min(600.0).round() as i32]
+    [
+        25,
+        (title / h as f64 * 720.0 + 10.0).min(600.0).round() as i32,
+    ]
 }
 
 /// Where mpv puts the picture when it draws the whole window (no offscreen

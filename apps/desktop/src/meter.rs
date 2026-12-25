@@ -346,7 +346,7 @@ fn parse_notes(meta: &Value, channels: usize) -> Option<Vec<f32>> {
 }
 
 /// A real video track is playing (cover art doesn't count).
-fn mpv_has_video(player: &Player) -> bool {
+pub fn mpv_has_video(player: &Player) -> bool {
     player.get_string("current-tracks/video/id").is_some()
         && player
             .get_string("current-tracks/video/albumart")
@@ -874,7 +874,11 @@ mod tests {
         assert!(g.contains("amerge=inputs=61,"), "{g}");
         assert!(g.contains("bandpass=f=65.4:") && g.contains("bandpass=f=1975.5:"));
         // Low sample rates lose the notes over their Nyquist limit.
-        assert!(note_graph("mono", 4_000).unwrap().contains("amerge=inputs=59,"));
+        assert!(
+            note_graph("mono", 4_000)
+                .unwrap()
+                .contains("amerge=inputs=59,")
+        );
         assert!(note_graph("hexagonal", 44_100).is_none());
     }
 
@@ -921,8 +925,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(33));
         }
         let _ = std::fs::remove_dir_all(&dir);
-        let share = |v: &[i32], n: i32| v.iter().filter(|&&x| x == n).count() as f32 / v.len().max(1) as f32;
-        assert!(share(&melody, 69) > 0.3 && share(&melody, 76) > 0.2, "{melody:?}");
+        let share = |v: &[i32], n: i32| {
+            v.iter().filter(|&&x| x == n).count() as f32 / v.len().max(1) as f32
+        };
+        assert!(
+            share(&melody, 69) > 0.3 && share(&melody, 76) > 0.2,
+            "{melody:?}"
+        );
         assert!(share(&melody, 69) + share(&melody, 76) > 0.85, "{melody:?}");
         assert!(share(&bass, 45) > 0.85, "{bass:?}");
     }

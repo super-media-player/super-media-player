@@ -341,7 +341,11 @@ fn read_tags(path: &Path) -> Option<Entry> {
             .flat_map(genre_list)
             .collect();
         e.genre = genres.join("; ");
-        e.year = tag.date().map(|d| u32::from(d.year)).filter(|y| (1000..3000).contains(y)).unwrap_or(0);
+        e.year = tag
+            .date()
+            .map(|d| u32::from(d.year))
+            .filter(|y| (1000..3000).contains(y))
+            .unwrap_or(0);
         e.disc = tag.disk().unwrap_or(0);
         e.track = tag.track().unwrap_or(0);
     }

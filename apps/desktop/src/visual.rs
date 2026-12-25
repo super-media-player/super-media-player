@@ -16,9 +16,7 @@ pub fn graph(kind: &str, aid: i64) -> Option<String> {
              rc=57:gc=208:bc=255:ac=255:rf=8:gf=4:bf=2:af=6,format=yuv420p"
         }
         // Only the bars, filling the whole picture (no scrolling sonogram).
-        "cqt" => {
-            "showcqt=s=1280x720:fps=30:bar_g=2:bar_v=9:axis=0:sono_h=0:count=2,format=yuv420p"
-        }
+        "cqt" => "showcqt=s=1280x720:fps=30:bar_g=2:bar_v=9:axis=0:sono_h=0:count=2,format=yuv420p",
         // Small (the GPU scales it up smoothly): ~6 s of music across, so it
         // fills at once and the beats stand out. `fps`: without it, it makes
         // hundreds of pictures a second.

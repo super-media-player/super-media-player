@@ -491,6 +491,7 @@ Items 1–12 landed in v0.39 (`basics.rs`, `mpris.rs`, `instance.rs`). Settings 
     - [x] SponsorBlock (v0.88): a button, by itself or off, and which parts, in the settings; marks on the seek bar. Same code as the desktop (`crates/online`). Also while casting
     - [x] Casting to Chromecast and DLNA (v0.88, `crates/casting`, shared with the desktop): phone videos, subtitles, web videos, radio and YouTube; converted on the phone when the TV can't play a file; volume keys, notification, next video. Checked in the emulator against fake devices; **not yet on a real Chromecast or TV**
     - [x] Swipe left or right over the video to go to another place in it, also while casting (v0.89). Waits for DLNA TVs that are still busy, as real ones are (`fake-cast-devices.py --busy`). Waits while a Samsung TV asks whether the phone may play, and says so when it refuses (v0.90). A playlist goes on past a video that fails while the app is in the background (v0.91; it used to stop)
+    - [x] An online video whose sound or picture the site refused is opened again, twice at most (v0.92, `crates/player-core/src/refused.rs`, shared with the desktop's `reopen.rs`). Checked in the emulator
     - [ ] YouTube's own playlists
     - [x] In the releases (v0.85): built in the smp-build container for arm64, signed with a release key that only the build machine has
   - [ ] Flatpak (needs flatpak-builder on the build machine)

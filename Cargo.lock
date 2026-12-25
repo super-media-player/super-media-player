@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "casting"
-version = "0.91.0"
+version = "0.92.0"
 dependencies = [
  "log",
  "player-core",
@@ -3105,7 +3105,7 @@ dependencies = [
 
 [[package]]
 name = "mpv-sys"
-version = "0.91.0"
+version = "0.92.0"
 dependencies = [
  "libloading 0.9.1",
 ]
@@ -3647,7 +3647,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "online"
-version = "0.91.0"
+version = "0.92.0"
 dependencies = [
  "serde_json",
  "sha2",
@@ -3909,7 +3909,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "player-core"
-version = "0.91.0"
+version = "0.92.0"
 dependencies = [
  "log",
  "mpv-sys",
@@ -4901,7 +4901,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "super-media-player"
-version = "0.91.0"
+version = "0.92.0"
 dependencies = [
  "casting",
  "env_logger",
@@ -4933,7 +4933,7 @@ dependencies = [
 
 [[package]]
 name = "super-media-player-android"
-version = "0.91.0"
+version = "0.92.0"
 dependencies = [
  "android_logger",
  "casting",

@@ -184,7 +184,10 @@ pub fn start(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Settings>
             }
             let duration = player.get_double("duration").unwrap_or(0.0);
             let pos = player.get_double("time-pos");
-            let video = ui.get_has_video();
+            // The UI hears of the picture a moment after mpv has it. Asking
+            // only the UI took a video that just opened for audio: too short
+            // to remember, so its place was lost.
+            let video = ui.get_has_video() || crate::meter::mpv_has_video(&player);
             if path.is_empty() || duration <= 0.0 || ui.get_idle() {
                 if path.is_empty() {
                     handled = None;
