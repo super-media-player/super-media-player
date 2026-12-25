@@ -84,6 +84,8 @@ struct Stream {
     refused: bool,
     /// How often it was opened again because of that.
     reopened: u32,
+    /// It comes in many pieces, open since then.
+    pieces: Option<Instant>,
 }
 
 /// The end of the name of this app's file in a release.
@@ -435,6 +437,7 @@ pub fn play_opened() {
             playing: false,
             refused: false,
             reopened: 0,
+            pieces: None,
         }));
         app.ui.set_error("".into());
         app.ui.set_video_title(opened.name.as_str().into());
@@ -886,6 +889,7 @@ impl App {
                 self.current.borrow_mut().started = true;
                 ui.set_connecting(false);
                 self.look_if_live();
+                self.look_if_in_pieces();
                 self.add_subtitles();
                 self.cast_opened();
                 self.ask_about_sponsors();
@@ -908,6 +912,11 @@ impl App {
                     }
                 }
             }
+            PlayerEvent::UnfinishedRecording => self.message(
+                "This livestream has just ended, and the site is still preparing the \
+                 recording. It may not play well yet: try again later.",
+                6000,
+            ),
             PlayerEvent::EndFile { reason, error } => {
                 if matches!(reason, EndReason::Error | EndReason::Eof) && self.cast_lost() {
                     log::info!("cast: closed here: {}", error.unwrap_or_default());
@@ -955,6 +964,9 @@ impl App {
                         Some(e) => format!("This file can't be played: {e}."),
                         None => "This file can't be played.".into(),
                     }),
+                    // It ended for want of a piece, and is on its way again.
+                    EndReason::Eof
+                        if self.stream.borrow().is_some() && !self.current.borrow().started => {}
                     EndReason::Eof => self.ended(),
                     _ => {}
                 }
@@ -971,6 +983,7 @@ impl App {
                     stream.problem.push_str(&text);
                 }
                 if refused::is_refusal(&prefix, &text)
+                    && !self.piece_refused()
                     && let Some(stream) = &mut *self.stream.borrow_mut()
                 {
                     stream.refused = true;
@@ -1140,11 +1153,52 @@ impl App {
         }
     }
 
+    fn look_if_in_pieces(&self) {
+        if let Some(stream) = &mut *self.stream.borrow_mut() {
+            stream.pieces = refused::in_pieces(&self.player).then(Instant::now);
+        }
+    }
+
+    /// A video in many pieces was refused one, and so will be the others:
+    /// open it again. False when it isn't such a video.
+    fn piece_refused(&self) -> bool {
+        // The TV gets its own.
+        if self.casting() {
+            return false;
+        }
+        match &mut *self.stream.borrow_mut() {
+            Some(s) => match s.pieces.take() {
+                Some(since) if since.elapsed() > refused::LASTED => s.reopened = 0,
+                Some(_) => {}
+                None => return false,
+            },
+            None => return false,
+        }
+        // It may have ended by now, without the pieces that follow.
+        let at = self
+            .player
+            .get_double("time-pos")
+            .unwrap_or_else(|| self.ui.get_position().into());
+        if !self.open_up_to(
+            refused::MAX_TRIES_PIECES,
+            "rest",
+            Some(at).filter(|t| *t > 1.0),
+        ) {
+            log::warn!("the site keeps refusing the pieces");
+            self.message("The site stopped sending this video. Try again later", 6000);
+        }
+        true
+    }
+
     /// Open an online video again, for new addresses. False when that was done
     /// often enough.
     fn open_again(&self, refused: &str, start: Option<f64>) -> bool {
+        self.open_up_to(refused::MAX_TRIES, refused, start)
+    }
+
+    fn open_up_to(&self, most: u32, refused: &str, start: Option<f64>) -> bool {
         let url = match &mut *self.stream.borrow_mut() {
-            Some(s) if s.reopened < refused::MAX_TRIES => {
+            Some(s) if s.reopened < most => {
                 s.reopened += 1;
                 s.refused = false;
                 s.playing = false;

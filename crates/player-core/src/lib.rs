@@ -6,6 +6,7 @@
 //! into an OpenGL framebuffer that the UI owns.
 
 mod node;
+mod pieces;
 pub mod refused;
 mod render;
 mod stream;
@@ -216,6 +217,13 @@ impl Player {
             let rc =
                 unsafe { (api.mpv_observe_property)(handle, id as u64, cname.as_ptr(), *format) };
             inner.check(rc, || format!("observe {name}"))?;
+        }
+        if config
+            .options
+            .iter()
+            .any(|(k, v)| k == "ytdl" && v == "yes")
+        {
+            pieces::watch(api, handle);
         }
         let level = cstring("warn")?;
         unsafe { (api.mpv_request_log_messages)(handle, level.as_ptr()) };
@@ -562,6 +570,14 @@ fn event_loop(inner: &Inner, mut on_event: impl FnMut(PlayerEvent)) {
                         text: node::cstr_to_string(m.text).trim_end().to_owned(),
                     }
                 }
+            }
+            MPV_EVENT_CLIENT_MESSAGE => {
+                let m = unsafe { &*(ev.data as *const mpv_event_client_message) };
+                let first = (m.num_args > 0).then(|| unsafe { node::cstr_to_string(*m.args) });
+                if first.as_deref() != Some(pieces::UNFINISHED) {
+                    continue;
+                }
+                PlayerEvent::UnfinishedRecording
             }
             MPV_EVENT_PROPERTY_CHANGE => {
                 let p = unsafe { &*(ev.data as *const mpv_event_property) };

@@ -124,6 +124,18 @@ pub struct mpv_event_end_file {
 }
 
 #[repr(C)]
+pub struct mpv_event_client_message {
+    pub num_args: c_int,
+    pub args: *mut *const c_char,
+}
+
+#[repr(C)]
+pub struct mpv_event_hook {
+    pub name: *const c_char,
+    pub id: u64,
+}
+
+#[repr(C)]
 pub struct mpv_event_start_file {
     pub playlist_entry_id: i64,
 }
@@ -255,6 +267,10 @@ mpv_functions! {
     mpv_create: fn() -> *mut mpv_handle;
     mpv_initialize: fn(*mut mpv_handle) -> c_int;
     mpv_terminate_destroy: fn(*mut mpv_handle);
+    mpv_create_client: fn(*mut mpv_handle, *const c_char) -> *mut mpv_handle;
+    mpv_destroy: fn(*mut mpv_handle);
+    mpv_hook_add: fn(*mut mpv_handle, u64, *const c_char, c_int) -> c_int;
+    mpv_hook_continue: fn(*mut mpv_handle, u64) -> c_int;
     mpv_set_option_string: fn(*mut mpv_handle, *const c_char, *const c_char) -> c_int;
     mpv_command: fn(*mut mpv_handle, *mut *const c_char) -> c_int;
     mpv_command_async: fn(*mut mpv_handle, u64, *mut *const c_char) -> c_int;

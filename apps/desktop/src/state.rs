@@ -114,6 +114,11 @@ impl UiState {
                 crate::silence::note_seek();
                 crate::cast::player_sought(false)
             }
+            PlayerEvent::UnfinishedRecording => ui.set_toast(
+                "This livestream has just ended, and the site is still preparing the \
+                 recording. It may not play well yet: try again later."
+                    .into(),
+            ),
             // A script asked mpv to quit: without the engine there is no player.
             PlayerEvent::Shutdown => {
                 let _ = slint::quit_event_loop();
@@ -233,6 +238,9 @@ impl UiState {
             Property::TimePos(_) | Property::Pause(_) | Property::Volume(_) | Property::Mute(_)
                 if crate::cast::active() => {}
             Property::TimePos(t) => {
+                if let Some(t) = t {
+                    crate::reopen::position(t);
+                }
                 ui.set_position(t.unwrap_or(0.0) as f32);
                 show_lyric_line(ui, t.unwrap_or(0.0));
             }

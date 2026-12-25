@@ -2,9 +2,11 @@
 //! (see [`player_core::refused`]).
 
 use std::cell::RefCell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use player_core::refused::{MAX_TRIES, SETTLE, is_refusal, missing, nothing_played};
+use player_core::refused::{
+    LASTED, MAX_TRIES, MAX_TRIES_PIECES, SETTLE, in_pieces, is_refusal, missing, nothing_played,
+};
 use player_core::{Player, Seek};
 use slint::{ComponentHandle, Timer};
 
@@ -23,6 +25,10 @@ struct State {
     refused: bool,
     /// It has started to play.
     playing: bool,
+    /// It comes in many pieces, open since then.
+    pieces: Option<Instant>,
+    /// Where it is.
+    at: f64,
     /// Times it was opened again.
     tries: u32,
     /// The entry on its way to be opened again, and where to go on in it.
@@ -45,12 +51,27 @@ impl State {
         self.online = online;
         self.refused = false;
         self.playing = false;
+        self.pieces = None;
+        self.at = self.go_on_at;
+    }
+
+    /// One of the many pieces was refused, and so will be all others. False
+    /// when it was opened often enough.
+    fn piece_refused(&mut self, since: Instant) -> bool {
+        if since.elapsed() > LASTED {
+            self.tries = 0;
+        }
+        self.try_up_to(MAX_TRIES_PIECES, self.at)
     }
 
     /// Count one more try; false when there were enough.
     fn try_again(&mut self, at: f64) -> bool {
+        self.try_up_to(MAX_TRIES, at)
+    }
+
+    fn try_up_to(&mut self, most: u32, at: f64) -> bool {
         self.refused = false;
-        if self.tries >= MAX_TRIES {
+        if self.tries >= most {
             return false;
         }
         self.tries += 1;
@@ -83,10 +104,19 @@ fn place(player: &Player, entry: i64) -> Option<usize> {
 
 /// The file is open: go on where the refused one was.
 pub fn file_loaded(player: &Player) {
-    let at = STATE.with_borrow_mut(|s| std::mem::take(&mut s.go_on_at));
+    let pieces = STATE.with_borrow(|s| s.online) && in_pieces(player);
+    let at = STATE.with_borrow_mut(|s| {
+        s.pieces = pieces.then(Instant::now);
+        std::mem::take(&mut s.go_on_at)
+    });
     if at > 0.0 {
         let _ = player.seek(Seek::Absolute(at));
     }
+}
+
+/// Playback is at `at`, or on its way there.
+pub fn position(at: f64) {
+    STATE.with_borrow_mut(|s| s.at = at);
 }
 
 /// Playback began, or went on after a seek.
@@ -105,6 +135,12 @@ pub fn log_line(ui: &AppWindow, prefix: &str, text: &str) {
     if !is_refusal(prefix, text) {
         return;
     }
+    if let Some(since) = STATE.with_borrow(|s| s.pieces) {
+        if !cast::active() {
+            piece_refused(ui, since);
+        }
+        return;
+    }
     let look = STATE.with_borrow_mut(|s| {
         s.refused = s.online;
         s.refused && s.playing
@@ -112,6 +148,21 @@ pub fn log_line(ui: &AppWindow, prefix: &str, text: &str) {
     // While it still opens, playback_started looks.
     if look {
         look_soon(ui);
+    }
+}
+
+fn piece_refused(ui: &AppWindow, since: Instant) {
+    let again = STATE.with_borrow_mut(|s| {
+        s.pieces = None; // The others don't count.
+        s.piece_refused(since)
+    });
+    if again {
+        log::warn!("the site refused a piece: opening the link again");
+        ui.set_toast("The site stopped sending the video. Opening it again…".into());
+        reopen_after(Duration::ZERO);
+    } else {
+        log::warn!("the site keeps refusing the pieces");
+        ui.set_toast("The site stopped sending this video. Try again later.".into());
     }
 }
 
@@ -200,6 +251,23 @@ mod tests {
         s.started(1, true);
         assert_eq!(s.go_on_at, 0.0);
         assert!(s.try_again(0.0));
+    }
+
+    #[test]
+    fn pieces_go_on_where_they_were() {
+        let mut s = State::default();
+        s.started(1, true);
+        for n in 0..MAX_TRIES_PIECES {
+            s.at = f64::from(n) * 30.0;
+            assert!(s.piece_refused(Instant::now()));
+            s.started(1, true);
+            assert_eq!(s.go_on_at, f64::from(n) * 30.0);
+        }
+        assert!(!s.piece_refused(Instant::now()));
+        // It played for long: these are new troubles.
+        if let Some(long_ago) = Instant::now().checked_sub(LASTED * 2) {
+            assert!(s.piece_refused(long_ago));
+        }
     }
 
     #[test]
