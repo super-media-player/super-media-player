@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use crate::Player;
+use crate::pieces::LIST;
 
 /// Times a link is opened again before giving up.
 pub const MAX_TRIES: u32 = 2;
@@ -27,6 +28,29 @@ pub const SETTLE: Duration = Duration::from_millis(1500);
 /// Maybe only its subtitles: [`missing`] tells.
 pub fn is_refusal(prefix: &str, text: &str) -> bool {
     prefix == "timeline" && text.contains("failed to load segment")
+        || is_piece_refusal(prefix, text)
+}
+
+/// The same for a piece of a video in many pieces ([`in_pieces`]). Without new
+/// addresses FFmpeg then asks for all the others in vain.
+fn is_piece_refusal(prefix: &str, text: &str) -> bool {
+    prefix == "ffmpeg/demuxer"
+        && text.starts_with("hls: Segment ")
+        && text.contains("failed too many times, skipping")
+}
+
+/// FFmpeg notes that a new piece begins like a file of its own. That is so
+/// for every piece of a video in many ([`in_pieces`]), and nothing is wrong.
+pub fn is_piece_note(prefix: &str, text: &str) -> bool {
+    prefix == "ffmpeg/demuxer"
+        && [
+            "Found duplicated MOOV Atom",
+            "Found unknown-length element with ID 0x18538067",
+            "Seek to desired resync point failed. Seeking to earliest point",
+            "hls: Disabling http_",
+        ]
+        .iter()
+        .any(|note| text.contains(note))
 }
 
 /// The error of a file that ended says that nothing of it could be played:
@@ -36,11 +60,11 @@ pub fn nothing_played(error: Option<&str>) -> bool {
 }
 
 /// The playing file is a livestream that just ended, put together from its
-/// pieces. When one is refused, mpv plays none of those after it.
+/// pieces. When one is refused, so are nearly always all those after it.
 pub fn in_pieces(player: &Player) -> bool {
     player
         .get_string("stream-open-filename")
-        .is_some_and(|s| s.starts_with("edl://") && s.contains("edl://!mp4_dash;"))
+        .is_some_and(|s| s.contains(LIST))
 }
 
 /// What a selected track of the playing file should have by now, but hasn't:
@@ -69,6 +93,18 @@ mod tests {
     fn knows_a_refused_stream() {
         assert!(is_refusal("timeline", "failed to load segment\n"));
         assert!(!is_refusal("ffmpeg", "https: HTTP error 403 Forbidden\n"));
+        assert!(is_refusal(
+            "ffmpeg/demuxer",
+            "hls: Segment 7 of playlist 0 failed too many times, skipping\n"
+        ));
+        assert!(is_piece_note(
+            "ffmpeg/demuxer",
+            "mov,mp4,m4a,3gp,3g2,mj2: Found duplicated MOOV Atom. Skipped it\n"
+        ));
+        assert!(!is_piece_note(
+            "ffmpeg/demuxer",
+            "hls: Failed to open segment 7\n"
+        ));
         assert!(nothing_played(Some("no audio or video data played")));
         assert!(!nothing_played(Some("loading failed")));
         assert!(!nothing_played(None));

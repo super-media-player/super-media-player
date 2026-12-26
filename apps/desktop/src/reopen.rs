@@ -237,6 +237,16 @@ fn piece_refused(ui: &AppWindow, since: Instant) {
     } else {
         log::warn!("the site keeps refusing the pieces");
         ui.set_toast("The site stopped sending this video. Try again later.".into());
+        // Not from in here, where mpv's events are read. Without this, all the
+        // pieces that are left would be asked for.
+        let entry = STATE.with_borrow(|s| s.entry);
+        Timer::single_shot(Duration::ZERO, move || {
+            if STATE.with_borrow(|s| s.entry == entry) {
+                with_player(|p| {
+                    let _ = p.command(&["playlist-next", "force"]);
+                });
+            }
+        });
     }
 }
 

@@ -6,15 +6,23 @@
 //! the list: mpv opens an address that sends no more than the last piece.
 //!
 //! yt-dlp does say how long the pieces are meant to be, and each has its
-//! exact time in it, so that is enough for mpv to play them in order. This
-//! runs right after mpv's script, as a client of its own: mpv waits for it
-//! before it opens the file.
+//! exact time in it, so that is enough to play them in order: from an HLS
+//! playlist, which FFmpeg reads. (mpv's own lists, EDL, can hold them too, but
+//! mpv keeps every piece open that it played: about 3 MB and a connection
+//! each, so 5 GB an hour.) FFmpeg only takes such a playlist from a file.
+//!
+//! This runs right after mpv's script, as a client of its own: mpv waits for
+//! it before it opens the file.
 
 use std::ffi::{CStr, CString};
-use std::fmt::Write;
+use std::fmt::Write as _;
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::time::Duration;
 
 use mpv_sys::*;
 use serde_json::Value as Json;
+use tempfile::NamedTempFile;
 
 use crate::node;
 
@@ -25,12 +33,23 @@ const PRIORITY: i32 = 15;
 /// What yt-dlp answered.
 const ANSWER: &CStr = c"user-data/mpv/ytdl/json-subprocess-result";
 const OPENS: &CStr = c"stream-open-filename";
+/// The names of the playlists start with this.
+pub(crate) const LIST: &str = "smp-pieces-";
+/// Playlists left by a player that was killed are deleted after this time.
+/// Their addresses are good for six hours.
+const LEFT: Duration = Duration::from_secs(8 * 3600);
+/// FFmpeg reads the playlist from a file, but the pieces from the internet:
+/// by itself it doesn't mix the two. And it asks twice before it goes on
+/// without a piece.
+const READS: &str = "protocol_whitelist=%35%file,crypto,data,http,https,tcp,tls,seg_max_retry=1";
 /// Tells the player that such a video can't be put together.
 pub(crate) const UNFINISHED: &str = "smp-unfinished-recording";
 
 struct Client {
     api: &'static Mpv,
     handle: *mut mpv_handle,
+    /// The playlists of the video that plays. Dropped, they are deleted.
+    lists: Vec<NamedTempFile>,
 }
 
 // SAFETY: the mpv client API is thread-safe, and one thread uses this handle.
@@ -49,19 +68,26 @@ pub(crate) fn watch(api: &'static Mpv, player: *mut mpv_handle) {
         log::warn!("no client for videos in pieces");
         return;
     }
-    let client = Client { api, handle };
+    let client = Client {
+        api,
+        handle,
+        lists: Vec::new(),
+    };
     for hook in [c"on_load", c"on_load_fail"] {
         unsafe { (api.mpv_hook_add)(handle, 0, hook.as_ptr(), PRIORITY) };
     }
     let thread = std::thread::Builder::new().name("mpv-pieces".into());
     // Without the thread the client is dropped, and mpv doesn't wait for it.
-    if let Err(e) = thread.spawn(move || client.run()) {
+    if let Err(e) = thread.spawn(move || {
+        delete_left(&std::env::temp_dir());
+        client.run();
+    }) {
         log::warn!("no thread for videos in pieces: {e}");
     }
 }
 
 impl Client {
-    fn run(self) {
+    fn run(mut self) {
         loop {
             let event = unsafe { &*(self.api.mpv_wait_event)(self.handle, -1.0) };
             match event.event_id {
@@ -77,7 +103,7 @@ impl Client {
         }
     }
 
-    fn opening(&self) {
+    fn opening(&mut self) {
         // Nothing for files, and for links that yt-dlp wasn't asked about.
         let Some(answer) = self.answer() else {
             return;
@@ -87,19 +113,22 @@ impl Client {
         };
         match put_together(&answer, &opens) {
             Pieces::None => {}
-            Pieces::Joined(list) => {
-                log::info!("a livestream that just ended: playing its pieces");
-                self.set(OPENS, &list);
-                // YouTube answers a request past the end of a piece with a
-                // wrong size, and FFmpeg then waits for more, or starts the
-                // piece again. Read straight through, it never asks.
-                let options = self.get(c"stream-lavf-o").unwrap_or_default();
-                let comma = if options.is_empty() { "" } else { "," };
-                self.set(
-                    c"file-local-options/stream-lavf-o",
-                    &format!("{options}{comma}seekable=0"),
-                );
-            }
+            Pieces::Joined(video) => match video.write(&std::env::temp_dir()) {
+                Ok((opens, lists)) => {
+                    log::info!("a livestream that just ended: playing its pieces");
+                    self.set(OPENS, &opens);
+                    self.lists = lists;
+                    let options = self.get(c"demuxer-lavf-o").unwrap_or_default();
+                    let comma = if options.is_empty() { "" } else { "," };
+                    self.set(
+                        c"file-local-options/demuxer-lavf-o",
+                        &format!("{options}{comma}{READS}"),
+                    );
+                    // mpv sees a file, and would read too little ahead.
+                    self.set(c"file-local-options/cache", "yes");
+                }
+                Err(e) => log::error!("no playlist for a video in pieces: {e}"),
+            },
             Pieces::Unknown => {
                 log::warn!("a livestream that just ended, in pieces of unknown length");
                 let message = CString::new(UNFINISHED).expect("no NUL");
@@ -158,10 +187,55 @@ impl Client {
 enum Pieces {
     /// Nothing to do: a normal video.
     None,
-    /// What mpv is to open instead.
-    Joined(String),
+    Joined(Joined),
     /// A livestream that just ended, but its pieces can't be put in order.
     Unknown,
+}
+
+/// What mpv is to open instead of what its script made.
+#[derive(Debug, PartialEq)]
+struct Joined {
+    /// What mpv's script made of it.
+    opens: String,
+    /// Addresses in it, and the playlists to put in their places.
+    lists: Vec<(String, String)>,
+}
+
+impl Joined {
+    /// Write the playlists. Returns what to open, and the files.
+    fn write(self, folder: &Path) -> io::Result<(String, Vec<NamedTempFile>)> {
+        let mut opens = self.opens;
+        let mut files = Vec::new();
+        for (url, list) in self.lists {
+            // Only this user can read it: the addresses have theirs in them.
+            let mut file = tempfile::Builder::new()
+                .prefix(LIST)
+                .suffix(".m3u8")
+                .tempfile_in(folder)?;
+            file.write_all(list.as_bytes())?;
+            let path = file
+                .path()
+                .to_str()
+                .ok_or_else(|| io::Error::other("the folder's name isn't text"))?;
+            opens = if opens == url {
+                path.to_owned()
+            } else {
+                opens.replace(&counted(&url), &counted(path))
+            };
+            files.push(file);
+        }
+        Ok((opens, files))
+    }
+}
+
+/// Delete the playlists that were left in `folder` long ago.
+fn delete_left(folder: &Path) {
+    for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let old = || file.metadata().ok()?.modified().ok()?.elapsed().ok();
+        if file.file_name().to_string_lossy().starts_with(LIST) && old().is_some_and(|t| t > LEFT) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
 }
 
 /// `answer` is yt-dlp's, `opens` what mpv's script made of it.
@@ -185,32 +259,29 @@ fn put_together(answer: &str, opens: &str) -> Pieces {
     formats.push(&video);
 
     let duration = video["duration"].as_f64();
-    let mut list = opens.to_owned();
-    let (mut joined, mut unknown) = (false, false);
+    let mut lists: Vec<(String, String)> = Vec::new();
     for format in formats {
         let Some(url) = format["url"].as_str() else {
             continue;
         };
-        let counted = counted(url);
-        if !in_pieces(format) || !(list == url || list.contains(&counted)) {
+        if !in_pieces(format)
+            || !(opens == url || opens.contains(&counted(url)))
+            || lists.iter().any(|(u, _)| u == url)
+        {
             continue;
         }
         let Some(pieces) = join(format, duration) else {
-            unknown = true;
-            continue;
+            return Pieces::Unknown;
         };
-        joined = true;
-        list = if list == url {
-            pieces
-        } else {
-            list.replace(&counted, &self::counted(&pieces))
-        };
+        lists.push((url.to_owned(), pieces));
     }
-    match (joined, unknown) {
-        (_, true) => Pieces::Unknown,
-        (true, false) => Pieces::Joined(list),
-        (false, false) => Pieces::None,
+    if lists.is_empty() {
+        return Pieces::None;
     }
+    Pieces::Joined(Joined {
+        opens: opens.to_owned(),
+        lists,
+    })
 }
 
 /// It has pieces that mpv's script couldn't use.
@@ -221,19 +292,23 @@ fn in_pieces(format: &Json) -> bool {
             .is_some_and(|f| f.len() > 1 && f.iter().all(|f| f["duration"].is_null()))
 }
 
-/// All pieces of a format as one, in mpv's words.
+/// All pieces of a format as an HLS playlist.
 fn join(format: &Json, duration: Option<f64>) -> Option<String> {
     let pieces = format["fragments"].as_array()?;
     let length = piece_length(format["target_duration"].as_f64(), duration, pieces.len())?;
-    let mut list = String::from("edl://!mp4_dash");
+    let mut list = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{}\n#EXT-X-PLAYLIST-TYPE:VOD\n",
+        length.ceil()
+    );
     for piece in pieces {
         let url = piece["url"].as_str()?;
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
+        let link = url.starts_with("https://") || url.starts_with("http://");
+        if !link || url.contains(char::is_control) {
             return None;
         }
-        write!(list, ";{},length={length}", counted(url)).ok()?;
+        write!(list, "#EXTINF:{length},\n{url}\n").ok()?;
     }
-    list.push(';');
+    list.push_str("#EXT-X-ENDLIST\n");
     Some(list)
 }
 
@@ -281,18 +356,46 @@ mod tests {
 
     const OPENS: &str = "edl://!new_stream;!delay_open,media_type=video;%19%https://a.example/v,length=10;!new_stream;%19%https://a.example/a,length=10";
 
+    fn playlist(kind: &str) -> String {
+        format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n#EXT-X-PLAYLIST-TYPE:VOD\n\
+             #EXTINF:5,\nhttps://a.example/{kind}?sq=0\n\
+             #EXTINF:5,\nhttps://a.example/{kind}?sq=1\n#EXT-X-ENDLIST\n"
+        )
+    }
+
+    /// What is opened, and what is in the files.
+    fn written(answer: &str, opens: &str) -> (String, Vec<(String, String)>) {
+        let Pieces::Joined(video) = put_together(answer, opens) else {
+            panic!("not joined");
+        };
+        let (opens, files) = video.write(&std::env::temp_dir()).unwrap();
+        let read = |f: &NamedTempFile| {
+            let path = f.path().to_str().unwrap().to_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            (path, text)
+        };
+        let lists: Vec<_> = files.iter().map(read).collect();
+        drop(files);
+        assert!(lists.iter().all(|(path, _)| !Path::new(path).exists()));
+        (opens, lists)
+    }
+
     #[test]
     fn joins_picture_and_sound() {
         let answer = video("post_live", &[format("v", 2), format("a", 2)]);
-        let v = "edl://!mp4_dash;%24%https://a.example/v?sq=0,length=5;%24%https://a.example/v?sq=1,length=5;";
-        let a = v.replace("/v?", "/a?");
+        let (opens, lists) = written(&answer, OPENS);
+        let [(v, v_list), (a, a_list)] = lists.as_slice() else {
+            panic!("{lists:?}");
+        };
+        assert_eq!((v_list, a_list), (&playlist("v"), &playlist("a")));
         assert_eq!(
-            put_together(&answer, OPENS),
-            Pieces::Joined(format!(
+            opens,
+            format!(
                 "edl://!new_stream;!delay_open,media_type=video;%{}%{v},length=10;!new_stream;%{}%{a},length=10",
                 v.len(),
                 a.len()
-            ))
+            )
         );
     }
 
@@ -300,13 +403,25 @@ mod tests {
     fn joins_one_alone() {
         let mut one = format("a", 2);
         one["live_status"] = "post_live".into();
-        assert_eq!(
-            put_together(&one.to_string(), "https://a.example/a"),
-            Pieces::Joined(
-                "edl://!mp4_dash;%24%https://a.example/a?sq=0,length=5;%24%https://a.example/a?sq=1,length=5;"
-                    .into()
-            )
-        );
+        let (opens, lists) = written(&one.to_string(), "https://a.example/a");
+        assert_eq!(lists, [(opens, playlist("a"))]);
+    }
+
+    #[test]
+    fn deletes_only_old_playlists() {
+        let folder = tempfile::tempdir().unwrap();
+        let make = |name: &str, age: Duration| {
+            let path = folder.path().join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+            path
+        };
+        let old = make("smp-pieces-a.m3u8", LEFT * 2);
+        let new = make("smp-pieces-b.m3u8", Duration::ZERO);
+        let other = make("other.m3u8", LEFT * 2);
+        delete_left(folder.path());
+        assert!(!old.exists() && new.exists() && other.exists());
     }
 
     #[test]
@@ -338,6 +453,16 @@ mod tests {
     fn says_when_it_cannot() {
         let mut odd = format("v", 2);
         odd["fragments"][1] = serde_json::json!({ "path": "sq/1" });
+        assert_eq!(
+            put_together(&video("post_live", &[odd]), OPENS),
+            Pieces::Unknown
+        );
+    }
+
+    #[test]
+    fn a_link_is_one_line() {
+        let mut odd = format("v", 2);
+        odd["fragments"][1]["url"] = "https://a.example/v\nfile:///etc/passwd".into();
         assert_eq!(
             put_together(&video("post_live", &[odd]), OPENS),
             Pieces::Unknown
