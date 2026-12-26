@@ -976,6 +976,9 @@ impl App {
                 prefix,
                 text,
             } => {
+                if refused::is_piece_note(&prefix, &text) {
+                    return;
+                }
                 log::warn!("mpv {level} [{prefix}] {}", text.trim_end());
                 if prefix == "ytdl_hook"
                     && let Some(stream) = &mut *self.stream.borrow_mut()
@@ -1185,7 +1188,11 @@ impl App {
             Some(at).filter(|t| *t > 1.0),
         ) {
             log::warn!("the site keeps refusing the pieces");
-            self.message("The site stopped sending this video. Try again later", 6000);
+            // All the pieces that are left would be asked for.
+            let _ = self.player.stop();
+            if !self.skip_broken() {
+                self.fail("The site stopped sending this video. Try again later.");
+            }
         }
         true
     }

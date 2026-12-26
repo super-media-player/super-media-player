@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use player_core::refused::is_piece_note;
 use player_core::{
     EndReason, Player, PlayerEvent, PlaylistEntry, Property, Track, TrackKind, display_name_for,
 };
@@ -201,7 +202,9 @@ impl UiState {
                 text,
             } => {
                 match level.as_str() {
-                    _ if is_noise(&prefix, &text) => log::debug!("[{prefix}] {text}"),
+                    _ if is_noise(&prefix, &text) || is_piece_note(&prefix, &text) => {
+                        log::debug!("[{prefix}] {text}")
+                    }
                     _ if self.playing_disc() && is_disc_timing_note(&prefix, &text) => {
                         log::debug!("[{prefix}] {text}")
                     }

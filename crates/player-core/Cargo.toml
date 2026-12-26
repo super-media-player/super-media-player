@@ -11,3 +11,4 @@ mpv-sys.workspace = true
 thiserror.workspace = true
 log.workspace = true
 serde_json = "1.0.157"
+tempfile = "3.27.0"
