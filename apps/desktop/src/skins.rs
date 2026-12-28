@@ -339,7 +339,8 @@ pub fn load_all() -> (Vec<Skin>, Vec<String>) {
 
 const MAX_SKIN_BYTES: u64 = 256 * 1024;
 
-fn is_safe_id(id: &str) -> bool {
+/// Whether a skin or theme may be called this: it names a file.
+pub fn is_safe_id(id: &str) -> bool {
     !id.is_empty()
         && !id.contains(['/', '\\', '\0', '\r', '\n'])
         && !id.contains("..")

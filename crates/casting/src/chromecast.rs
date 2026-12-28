@@ -2,11 +2,10 @@
 //! on port 8009. The device's "Default Media Receiver" is started with the
 //! first file; it fetches the media from our server by itself.
 
-use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -134,70 +133,23 @@ fn take_messages(buf: &mut Vec<u8>) -> Result<Vec<Message>, String> {
 
 // ---- TLS ----
 
-static CERT_PINS: OnceLock<Mutex<HashMap<String, [u8; 32]>>> = OnceLock::new();
-
-fn sha256_cert(provider: &rustls::crypto::CryptoProvider, der: &[u8]) -> Option<[u8; 32]> {
-    let hash = provider.cipher_suites.iter().find_map(|cs| {
-        let common = match cs {
-            rustls::SupportedCipherSuite::Tls13(s) => &s.common,
-            rustls::SupportedCipherSuite::Tls12(s) => &s.common,
-        };
-        (common.hash_provider.algorithm() == rustls::crypto::hash::HashAlgorithm::SHA256)
-            .then_some(common.hash_provider)
-    })?;
-    let out = hash.hash(der);
-    out.as_ref().try_into().ok()
-}
-
-fn check_tofu_pin(
-    pins: &mut HashMap<String, [u8; 32]>,
-    device_key: &str,
-    fp: [u8; 32],
-) -> Result<(), rustls::Error> {
-    match pins.get(device_key) {
-        Some(&pinned) if pinned == fp => Ok(()),
-        Some(_) => {
-            log::warn!(
-                "cast: TLS certificate for {device_key} changed unexpectedly (TOFU mismatch)"
-            );
-            Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::BadSignature,
-            ))
-        }
-        None => {
-            pins.insert(device_key.to_owned(), fp);
-            Ok(())
-        }
-    }
-}
-
 /// Chromecasts have self-signed certificates: there is no CA chain to check,
-/// as with every sender app. We apply Trust-On-First-Use (TOFU) SHA-256
-/// pinning per device address so a mid-session certificate swap is rejected.
+/// as with every sender app. Remembering one per address doesn't work: they
+/// make new ones, and the router gives addresses to other devices.
 #[derive(Debug)]
 struct AnyCertificate {
     provider: rustls::crypto::CryptoProvider,
-    device_key: String,
-    pin: bool,
 }
 
 impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
     fn verify_server_cert(
         &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::pki_types::CertificateDer<'_>,
         _: &[rustls::pki_types::CertificateDer<'_>],
         _: &rustls::pki_types::ServerName<'_>,
         _: &[u8],
         _: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if self.pin {
-            let fp = sha256_cert(&self.provider, end_entity.as_ref()).ok_or(
-                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding),
-            )?;
-            let map = CERT_PINS.get_or_init(Mutex::default);
-            let mut pins = map.lock().unwrap_or_else(|e| e.into_inner());
-            check_tofu_pin(&mut pins, &self.device_key, fp)?;
-        }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
@@ -235,7 +187,7 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
 
 type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
-fn connect_tls(addr: SocketAddr, timeout: Duration, pin: bool) -> Result<Tls, String> {
+fn connect_tls(addr: SocketAddr, timeout: Duration) -> Result<Tls, String> {
     let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_write_timeout(Some(timeout));
@@ -243,8 +195,6 @@ fn connect_tls(addr: SocketAddr, timeout: Duration, pin: bool) -> Result<Tls, St
     let provider = crate::tls::provider();
     let verifier = AnyCertificate {
         provider: provider.clone(),
-        device_key: addr.to_string(),
-        pin,
     };
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
@@ -268,7 +218,7 @@ fn connect_tls(addr: SocketAddr, timeout: Duration, pin: bool) -> Result<Tls, St
 /// we also require a valid CASTV2 heartbeat reply so plain HTTPS services
 /// are not misclassified as Chromecasts.
 pub(crate) fn probe(addr: SocketAddr) -> bool {
-    let Ok(mut tls) = connect_tls(addr, Duration::from_secs(2), false) else {
+    let Ok(mut tls) = connect_tls(addr, Duration::from_secs(2)) else {
         return false;
     };
     if addr.port() == 8009 {
@@ -305,7 +255,7 @@ pub(crate) fn probe(addr: SocketAddr) -> bool {
 }
 
 fn connect(d: &Device) -> Result<Tls, String> {
-    let tls = connect_tls(d.addr, Duration::from_secs(5), true)
+    let tls = connect_tls(d.addr, Duration::from_secs(5))
         .map_err(|e| format!("couldn't connect securely to {} ({e})", d.name))?;
     let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
     Ok(tls)
@@ -723,19 +673,6 @@ mod tests {
             assert_eq!(Message::decode(&v), None);
         }
         assert!(Message::decode(&[0x09, 1, 2, 3, 4, 5, 6, 7, 8]).is_some());
-    }
-
-    #[test]
-    fn tofu_pinning() {
-        let provider = crate::tls::provider();
-        let fp1 = sha256_cert(&provider, b"cert-a").unwrap();
-        let fp2 = sha256_cert(&provider, b"cert-b").unwrap();
-        assert_ne!(fp1, fp2);
-        let mut pins = HashMap::new();
-        assert!(check_tofu_pin(&mut pins, "192.168.1.30:8009", fp1).is_ok());
-        assert!(check_tofu_pin(&mut pins, "192.168.1.30:8009", fp1).is_ok());
-        assert!(check_tofu_pin(&mut pins, "192.168.1.30:8009", fp2).is_err());
-        assert!(check_tofu_pin(&mut pins, "192.168.1.31:8009", fp2).is_ok());
     }
 
     #[test]

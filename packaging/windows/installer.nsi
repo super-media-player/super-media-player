@@ -203,7 +203,19 @@ Section "${APP}" SecApp
   SetOutPath "$INSTDIR"
   File /r "${STAGE}\*.*"
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ; Up to 0.95 the shortcuts were only the current user's: replace them.
+  StrCpy $0 0
+  SetShellVarContext current
+  Delete "$SMPROGRAMS\${APP}.lnk"
+  ${If} ${FileExists} "$DESKTOP\${APP}.lnk"
+    StrCpy $0 1
+    Delete "$DESKTOP\${APP}.lnk"
+  ${EndIf}
+  SetShellVarContext all
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\smp.ico"
+  ${If} $0 == 1
+    CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\smp.ico"
+  ${EndIf}
   WriteRegStr HKLM "Software\SuperMediaPlayer" "InstallDir" "$INSTDIR"
   ; Settings → Apps
   WriteRegStr HKLM "${UNINST}" "DisplayName" "${APP}"
@@ -251,6 +263,9 @@ Section /o "Desktop shortcut" SecDesktop
 SectionEnd
 
 Section "Uninstall"
+  SetShellVarContext current
+  Delete "$SMPROGRAMS\${APP}.lnk"
+  Delete "$DESKTOP\${APP}.lnk"
   SetShellVarContext all
   SetRegView 64
   Delete "$SMPROGRAMS\${APP}.lnk"

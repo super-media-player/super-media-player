@@ -45,6 +45,9 @@ recording goes to your Videos folder, in its original quality.
 3. **Episodes** lists a show's episodes; double-click one to play it.
 4. **Subscribe** keeps the show in this list.
 
+A show that isn't found, or one on your own server (Audiobookshelf, say): paste the address
+of its feed, such as `http://192.168.1.10:13378/feed/myshow`, and press Enter.
+
 ![Searching podcasts](../images/podcasts.png)
 
 Long episodes continue where you stopped. Use `]` to listen faster; voices keep their

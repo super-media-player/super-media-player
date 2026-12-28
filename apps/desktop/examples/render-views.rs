@@ -44,6 +44,12 @@ impl Platform for Offscreen {
     }
 }
 
+/// What gvfs says about an SSH server it doesn't know.
+const TRUST: &str = "Identity Verification Failed\nVerifying the identity of “myserver (192.168.1.20)” \
+failed, this happens when you log in to a computer the first time.\nThe identity sent by the \
+remote computer is “SHA256:KhD5PiVua/kqj7nH5frV/VxdxtSHhVTA3L+wb9tdA04”. If you want to be \
+absolutely sure it is safe to continue, contact the system administrator.";
+
 fn main() {
     let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| ".".into()));
     std::fs::create_dir_all(&out).unwrap();
@@ -116,6 +122,8 @@ fn main() {
         ("library-saved", 2, (600, 560), false),
         ("library-saved-min", 2, (470, 316), true),
         ("library-network-min", 2, (470, 560), true),
+        ("library-network-trust", 0, (1100, 720), false),
+        ("library-network-trust-min", 2, (470, 560), true),
         ("library-radio-min", 0, (520, 420), false),
         ("settings-min", 2, (600, 560), false),
         ("settings-shortcuts-min", 0, (520, 420), false),
@@ -252,6 +260,12 @@ fn main() {
         ui.set_subsync_status(
             "Done: moved 2.3 s earlier, and fitted to the frame rate (-4.1 %).".into(),
         );
+        let trust = name.starts_with("library-network-trust");
+        ui.set_library_question(if trust { TRUST } else { "" }.into());
+        if trust {
+            ui.set_library_tab(3);
+            ui.set_library_status("".into());
+        }
         if name == "library-saved" {
             ui.set_library_tab(0);
             ui.set_library_status("".into());

@@ -164,10 +164,9 @@ public class PlaybackService extends Service {
         }
         WifiManager wifiManager = getApplicationContext().getSystemService(WifiManager.class);
         if (wifiManager != null) {
+            // Not the low latency one: that only works while the screen is on.
             @SuppressWarnings("deprecation")
-            int mode = Build.VERSION.SDK_INT >= 29
-                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                    : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+            int mode = WifiManager.WIFI_MODE_FULL_HIGH_PERF;
             wifi = wifiManager.createWifiLock(mode, "smp:online");
             wifi.setReferenceCounted(false);
         }

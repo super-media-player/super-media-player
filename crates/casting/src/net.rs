@@ -41,7 +41,9 @@ fn is_allowed_lan_v4(v4: Ipv4Addr) -> bool {
     if v4 == Ipv4Addr::new(169, 254, 169, 254) {
         return false;
     }
-    v4.is_private() || v4.is_link_local()
+    // 100.64.0.0/10: devices reached through Tailscale.
+    let tailscale = v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64;
+    v4.is_private() || v4.is_link_local() || tailscale
 }
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -300,6 +302,8 @@ mod tests {
         assert!(validate_lan_url("http://10.0.0.5/x", None).is_some());
         assert!(validate_lan_url("http://172.16.1.2:9000/x", None).is_some());
         assert!(validate_lan_url("http://169.254.1.2/x", None).is_some());
+        assert!(validate_lan_url("http://100.101.102.103:9197/dmr", None).is_some());
+        assert!(validate_lan_url("http://100.128.0.1/x", None).is_none());
         assert!(validate_lan_url("http://[fd00::1]:8080/x", None).is_some());
         assert!(validate_lan_url("http://[fe80::1]:8080/x", None).is_some());
         // Rejected targets: loopback, unspecified, multicast, metadata, public, wrong scheme, userinfo, control chars.

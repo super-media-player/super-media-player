@@ -897,6 +897,9 @@ export component AppWindow inherits Window {
     in property <[LibraryRow]> library-rows;
     in property <string> library-status;
     in property <bool> library-busy;
+    // About a server that isn't known yet; "" when there is nothing to ask.
+    in property <string> library-question;
+    callback library-trust(bool);
     in property <bool> library-episodes;
     callback library-show();
     callback library-search(string);
@@ -3222,6 +3225,8 @@ export component AppWindow inherits Window {
             rows: root.library-rows;
             status: root.library-status;
             busy: root.library-busy;
+            question: root.library-question;
+            trust(yes) => { root.library-trust(yes); }
             episodes: root.library-episodes;
             show => { root.library-show(); }
             search(t) => { root.library-search(t); }
