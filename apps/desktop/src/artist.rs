@@ -72,6 +72,60 @@ pub(crate) fn http_get(url: &str, limit: u64) -> Option<Vec<u8>> {
     }
 }
 
+/// GET `url` (at most `limit` bytes), without following HTTP redirects.
+pub(crate) fn http_get_no_redirect(url: &str, limit: u64) -> Option<Vec<u8>> {
+    let resp = ureq::get(url)
+        .config()
+        .max_redirects(0)
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .build()
+        .header("User-Agent", AGENT)
+        .call();
+    let mut resp = match resp {
+        Ok(r) => r,
+        Err(ureq::Error::StatusCode(code)) if code != 429 && code < 500 => return None,
+        Err(e) => {
+            log::debug!("{url}: {e}");
+            TRANSIENT.with(|t| t.set(true));
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        return None;
+    }
+    match resp.body_mut().with_config().limit(limit).read_to_vec() {
+        Ok(b) => Some(b),
+        Err(_) => {
+            TRANSIENT.with(|t| t.set(true));
+            None
+        }
+    }
+}
+
+/// Strictly validate a Deezer CDN image URL (HTTPS, no userinfo, exact/subdomain host).
+pub(crate) fn is_deezer_image_url(url: &str) -> bool {
+    if url.is_empty() || url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Ok(uri) = ureq::http::Uri::try_from(url) else {
+        return false;
+    };
+    if !uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        return false;
+    }
+    let Some(auth) = uri.authority() else {
+        return false;
+    };
+    if auth.as_str().contains('@') {
+        return false;
+    }
+    let host = auth.host().to_ascii_lowercase();
+    host == "dzcdn.net" || host.ends_with(".dzcdn.net") || host.ends_with(".deezer.com")
+}
+
 /// Start a lookup: forget earlier transient failures on this thread.
 pub(crate) fn begin_lookup() {
     TRANSIENT.with(|t| t.set(false));
@@ -97,17 +151,14 @@ pub(crate) fn fresh_miss(meta: &std::fs::Metadata) -> bool {
 }
 
 fn cache_path(artist: &str) -> Option<PathBuf> {
-    let safe: String = artist
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '_' })
-        .take(80)
-        .collect();
-    (!safe.trim_matches('_').is_empty())
-        .then(|| {
-            crate::settings::cache_dir().map(|d| d.join("artists").join(format!("{safe}.jpg")))
-        })
-        .flatten()
+    use sha2::{Digest, Sha256};
+    let norm = artist.trim().to_lowercase();
+    if norm.is_empty() {
+        return None;
+    }
+    let hash = Sha256::digest(norm.as_bytes());
+    let name: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
+    crate::settings::cache_dir().map(|d| d.join("artists").join(format!("{name}.jpg")))
 }
 
 /// Look the artist up online. Blocking; run it off the UI thread. Returns a
@@ -128,17 +179,14 @@ pub fn fetch_online(artist: &str) -> Option<PathBuf> {
     if result.is_none() && lookup_failed() {
         return None; // offline or the like: try again next time
     }
-    if let Some(dir) = cache.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(&cache, result.as_deref().unwrap_or_default());
+    let _ = crate::process::atomic_write(&cache, result.as_deref().unwrap_or_default(), false);
     result.map(|_| cache)
 }
 
 /// "Artist feat. Other" and "A; B" → the first artist. Not "&" or ",":
 /// those are part of many band names.
 fn primary_artist(s: &str) -> String {
-    let lower = s.to_lowercase();
+    let lower = s.to_ascii_lowercase();
     let mut end = s.len();
     for sep in [" feat.", " feat ", " ft.", " featuring ", ";", " / "] {
         if let Some(i) = lower.find(sep) {
@@ -155,16 +203,15 @@ fn lookup_deezer(artist: &str) -> Option<Vec<u8>> {
     );
     let json = String::from_utf8(http_get(&url, 1 << 20)?).ok()?;
     let pic = json_string_field(&json, "picture_big")?;
-    // Only fetch pictures from Deezer's own image servers.
-    let host = pic.strip_prefix("https://")?.split('/').next()?;
-    if !(host == "dzcdn.net" || host.ends_with(".dzcdn.net") || host.ends_with(".deezer.com")) {
+    // Only fetch pictures from Deezer's own image servers, without following redirects.
+    if !is_deezer_image_url(&pic) {
         return None;
     }
     // Deezer's placeholder for artists without a picture has an empty hash.
     if pic.contains("/artist//") {
         return None;
     }
-    let img = http_get(&pic, 8 << 20)?;
+    let img = http_get_no_redirect(&pic, 8 << 20)?;
     let is_image = img.starts_with(&[0xFF, 0xD8, 0xFF]) || img.starts_with(b"\x89PNG");
     is_image.then_some(img)
 }
@@ -180,53 +227,25 @@ pub(crate) fn url_encode(s: &str) -> String {
         .collect()
 }
 
-/// The first `"field":"value"` string in a JSON text, unescaped. Enough for
-/// the one URL we need, without a JSON library.
-pub(crate) fn json_string_field(json: &str, field: &str) -> Option<String> {
-    let key = format!("\"{field}\"");
-    let rest = &json[json.find(&key)? + key.len()..];
-    let rest = rest
-        .trim_start()
-        .strip_prefix(':')?
-        .trim_start()
-        .strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'u' => {
-                    let mut hex4 = || {
-                        u32::from_str_radix(&chars.by_ref().take(4).collect::<String>(), 16).ok()
-                    };
-                    let hi = hex4()?;
-                    // Characters outside the BMP (emoji) come as a
-                    // surrogate pair: \ud83c\udfb5.
-                    let code = if (0xD800..0xDC00).contains(&hi) {
-                        let lo = (chars.next() == Some('\\') && chars.next() == Some('u'))
-                            .then(|| {
-                                u32::from_str_radix(&chars.by_ref().take(4).collect::<String>(), 16)
-                                    .ok()
-                            })
-                            .flatten()
-                            .filter(|lo| (0xDC00..0xE000).contains(lo));
-                        lo.map_or(0xFFFD, |lo| 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
-                    } else {
-                        hi
-                    };
-                    out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-                }
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                'r' => out.push('\r'),
-                'b' | 'f' => {}
-                other => out.push(other),
-            },
-            c => out.push(c),
+fn find_json_string<'a>(v: &'a serde_json::Value, field: &str) -> Option<&'a str> {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(s) = map.get(field).and_then(serde_json::Value::as_str) {
+                return Some(s);
+            }
+            map.values().find_map(|child| find_json_string(child, field))
         }
+        serde_json::Value::Array(arr) => {
+            arr.iter().find_map(|child| find_json_string(child, field))
+        }
+        _ => None,
     }
-    None
+}
+
+/// The first `"field":"value"` string in a JSON document, parsed with `serde_json`.
+pub(crate) fn json_string_field(json: &str, field: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    find_json_string(&v, field).map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -251,7 +270,16 @@ mod tests {
         );
         assert_eq!(primary_artist("Simon & Garfunkel"), "Simon & Garfunkel");
         assert_eq!(primary_artist("Queen; David Bowie"), "Queen");
+        // Turkish capital I-dot expands in Unicode lowercase; must not panic on UTF-8 boundaries.
+        assert_eq!(primary_artist("İİ;é"), "İİ");
         assert_eq!(url_encode("AC/DC é"), "AC%2FDC%20%C3%A9");
+        assert!(is_deezer_image_url(
+            "https://e-cdns-images.dzcdn.net/images/artist/abc/500x500.jpg"
+        ));
+        assert!(!is_deezer_image_url("http://dzcdn.net/a.jpg"));
+        assert!(!is_deezer_image_url("https://evil.com@dzcdn.net/a.jpg"));
+        assert!(!is_deezer_image_url("https://dzcdn.net.evil.com/a.jpg"));
+        assert!(!is_deezer_image_url("https://127.0.0.1/a.jpg"));
         assert_eq!(
             json_string_field(r#"{"a": "x\ud83c\udfb5y\u00e9\/"}"#, "a").as_deref(),
             Some("x\u{1F3B5}yé/")

@@ -57,6 +57,9 @@ pub fn channels(layout: &str) -> Option<usize> {
 /// Nyquist limit of low sample rates.
 fn centers(samplerate: u32) -> Vec<f64> {
     let top = HIGH_HZ.min(f64::from(samplerate) * 0.45);
+    if top <= LOW_HZ {
+        return Vec::new();
+    }
     (0..BANDS)
         .map(|i| LOW_HZ * (top / LOW_HZ).powf(i as f64 / (BANDS - 1) as f64))
         .collect()
@@ -66,7 +69,13 @@ fn centers(samplerate: u32) -> Vec<f64> {
 /// e.g. "stereo"). `None` when the layout is not one we can restore.
 pub fn graph(layout: &str, samplerate: u32) -> Option<String> {
     let cs = centers(samplerate);
-    let width = (cs[BANDS - 1] / cs[0]).log2() / (BANDS - 1) as f64;
+    if cs.len() < 2 {
+        return None;
+    }
+    let width = (cs[cs.len() - 1] / cs[0]).log2() / (cs.len() - 1) as f64;
+    if !width.is_finite() || width <= 0.0 {
+        return None;
+    }
     band_graph(layout, &cs, width)
 }
 
@@ -181,7 +190,7 @@ impl Default for Tone {
 /// The tone chain: bass and treble shelves (-12..12 dB), the 10-band
 /// equalizer when it is on, a volume stage for fades between songs, and a
 /// limiter. At 0 dB everything passes the sound through unchanged. The
-/// instance names (`bass@lo`, `eq3@eq`, `volume@xf`, ...) let [`set_tone`],
+/// instance names (`bass@lo`, `equalizer@eq3`, `volume@xf`, ...) let [`set_tone`],
 /// [`set_eq_band`] and [`set_fade`] change one while it plays.
 ///
 /// A boost lifts loud peaks over full scale. In 16-bit audio (CDs) the
@@ -268,7 +277,7 @@ pub fn set_tone(player: &Player, bass_db: f64, treble_db: f64) {
 /// Change one equalizer band on the playing file.
 pub fn set_eq_band(player: &Player, band: usize, gain_db: f64) {
     let g = format!("{gain_db:.1}");
-    let inst = format!("eq{band}@eq");
+    let inst = format!("equalizer@eq{band}");
     let _ = player.command(&["af-command", TONE_LABEL, "g", &g, &inst]);
 }
 

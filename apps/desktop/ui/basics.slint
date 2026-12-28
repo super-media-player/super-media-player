@@ -183,6 +183,13 @@ export component MediaInfoPanel inherits Panel {
     in property <[InfoRow]> rows;
     // The same as plain text, for "Copy as text".
     in property <string> as-text;
+    property <bool> copied: false;
+    changed as-text => { root.copied = false; }
+    copy-reset := Timer {
+        interval: 2s;
+        running: root.copied;
+        triggered => { root.copied = false; }
+    }
 
     title: "Media information";
     card-width: 640px;
@@ -229,12 +236,13 @@ export component MediaInfoPanel inherits Panel {
             read-only: true;
         }
         Button {
-            text: "Copy as text";
+            text: root.copied ? "Copied" : "Copy as text";
             clicked => {
                 copier.select-all();
                 copier.copy();
                 copier.clear-selection();
-                self.text = "Copied";
+                root.copied = true;
+                copy-reset.restart();
             }
         }
     }

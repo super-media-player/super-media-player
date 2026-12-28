@@ -63,7 +63,25 @@ fn needs_raw(through_drive: Option<bool>, through_folder: impl FnOnce() -> Optio
 
 /// Make `dir` a folder holding a link to each thing in `root`, and nothing else.
 fn link_folder(root: &Path, dir: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::other(
+            "refusing to use symlinked stand-in directory",
+        ));
+    }
     std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::other(
+                "stand-in path is not a real directory",
+            ));
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     for e in std::fs::read_dir(dir)? {
         let path = e?.path();
         // Only links are ever made here; anything else isn't ours.
@@ -90,10 +108,8 @@ fn stand_in(device: &str) -> PathBuf {
         .into_owned();
     let base = match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(d) if Path::new(&d).is_dir() => PathBuf::from(d).join("super-media-player"),
-        _ => {
-            let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
-            std::env::temp_dir().join(format!("super-media-player-{user}"))
-        }
+        _ => crate::settings::cache_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("super-media-player")),
     };
     base.join(format!("bluray-{name}"))
 }
@@ -108,16 +124,11 @@ mod linux {
 
     use super::UNIT;
 
-    unsafe extern "C" {
-        fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
-    }
-    const POSIX_FADV_DONTNEED: c_int = 4;
-
     /// Forget what the system has cached of a file (or a whole drive).
     fn drop_cache(path: &Path) {
         if let Ok(f) = std::fs::File::open(path) {
             // SAFETY: a plain system call on a descriptor we own; advisory only.
-            unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
+            unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
         }
     }
 

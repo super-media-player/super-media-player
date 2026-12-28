@@ -128,7 +128,13 @@ pub fn file_started(player: &Player, entry: i64) {
 
 /// Where in the playlist an entry is now.
 fn place(player: &Player, entry: i64) -> Option<usize> {
-    let count = player.get_double("playlist-count").unwrap_or(0.0) as usize;
+    if let Some(pos) = player.get_double("playlist-pos").filter(|&p| p >= 0.0) {
+        let i = pos as usize;
+        if player.get_double(&format!("playlist/{i}/id")) == Some(entry as f64) {
+            return Some(i);
+        }
+    }
+    let count = player.get_double("playlist-count").unwrap_or(0.0).max(0.0) as usize;
     (0..count).find(|i| player.get_double(&format!("playlist/{i}/id")) == Some(entry as f64))
 }
 

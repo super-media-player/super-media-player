@@ -2,10 +2,11 @@
 //! on port 8009. The device's "Default Media Receiver" is started with the
 //! first file; it fetches the media from our server by itself.
 
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
-use std::sync::Arc;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -23,6 +24,8 @@ const ME: &str = "sender-smp";
 const RECEIVER: &str = "receiver-0";
 /// Larger messages than this are not part of the protocol.
 const MAX_MESSAGE: usize = 256 * 1024;
+/// How long to wait for a receiver LAUNCH response before unblocking loads.
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 // ---- framing ----
 
@@ -97,8 +100,12 @@ impl Message {
                         _ => {}
                     }
                 }
-                5 => i += 4,
-                1 => i += 8,
+                5 => {
+                    i = i.checked_add(4).filter(|&end| end <= b.len())?;
+                }
+                1 => {
+                    i = i.checked_add(8).filter(|&end| end <= b.len())?;
+                }
                 _ => return None,
             }
         }
@@ -127,20 +134,70 @@ fn take_messages(buf: &mut Vec<u8>) -> Result<Vec<Message>, String> {
 
 // ---- TLS ----
 
-/// Chromecasts have self-signed certificates: there is no name to check, as
-/// with every sender app. The connection stays inside the home network.
+static CERT_PINS: OnceLock<Mutex<HashMap<String, [u8; 32]>>> = OnceLock::new();
+
+fn sha256_cert(provider: &rustls::crypto::CryptoProvider, der: &[u8]) -> Option<[u8; 32]> {
+    let hash = provider.cipher_suites.iter().find_map(|cs| {
+        let common = match cs {
+            rustls::SupportedCipherSuite::Tls13(s) => &s.common,
+            rustls::SupportedCipherSuite::Tls12(s) => &s.common,
+        };
+        (common.hash_provider.algorithm() == rustls::crypto::hash::HashAlgorithm::SHA256)
+            .then_some(common.hash_provider)
+    })?;
+    let out = hash.hash(der);
+    out.as_ref().try_into().ok()
+}
+
+fn check_tofu_pin(
+    pins: &mut HashMap<String, [u8; 32]>,
+    device_key: &str,
+    fp: [u8; 32],
+) -> Result<(), rustls::Error> {
+    match pins.get(device_key) {
+        Some(&pinned) if pinned == fp => Ok(()),
+        Some(_) => {
+            log::warn!(
+                "cast: TLS certificate for {device_key} changed unexpectedly (TOFU mismatch)"
+            );
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature,
+            ))
+        }
+        None => {
+            pins.insert(device_key.to_owned(), fp);
+            Ok(())
+        }
+    }
+}
+
+/// Chromecasts have self-signed certificates: there is no CA chain to check,
+/// as with every sender app. We apply Trust-On-First-Use (TOFU) SHA-256
+/// pinning per device address so a mid-session certificate swap is rejected.
 #[derive(Debug)]
-struct AnyCertificate(rustls::crypto::CryptoProvider);
+struct AnyCertificate {
+    provider: rustls::crypto::CryptoProvider,
+    device_key: String,
+    pin: bool,
+}
 
 impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
     fn verify_server_cert(
         &self,
-        _: &rustls::pki_types::CertificateDer<'_>,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
         _: &[rustls::pki_types::CertificateDer<'_>],
         _: &rustls::pki_types::ServerName<'_>,
         _: &[u8],
         _: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if self.pin {
+            let fp = sha256_cert(&self.provider, end_entity.as_ref()).ok_or(
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding),
+            )?;
+            let map = CERT_PINS.get_or_init(Mutex::default);
+            let mut pins = map.lock().unwrap_or_else(|e| e.into_inner());
+            check_tofu_pin(&mut pins, &self.device_key, fp)?;
+        }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
@@ -149,7 +206,12 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
         c: &rustls::pki_types::CertificateDer<'_>,
         d: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+        rustls::crypto::verify_tls12_signature(
+            m,
+            c,
+            d,
+            &self.provider.signature_verification_algorithms,
+        )
     }
     fn verify_tls13_signature(
         &self,
@@ -157,37 +219,94 @@ impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
         c: &rustls::pki_types::CertificateDer<'_>,
         d: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+        rustls::crypto::verify_tls13_signature(
+            m,
+            c,
+            d,
+            &self.provider.signature_verification_algorithms,
+        )
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
 type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
-fn connect(d: &Device) -> Result<Tls, String> {
-    let tcp = TcpStream::connect_timeout(&d.addr, Duration::from_secs(5))
-        .map_err(|e| format!("{} didn't answer ({e})", d.name))?;
+fn connect_tls(addr: SocketAddr, timeout: Duration, pin: bool) -> Result<Tls, String> {
+    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
     let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    let _ = tcp.set_read_timeout(Some(timeout));
     let provider = crate::tls::provider();
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
+    let verifier = AnyCertificate {
+        provider: provider.clone(),
+        device_key: addr.to_string(),
+        pin,
+    };
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+        .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    let name = rustls::pki_types::ServerName::IpAddress(d.addr.ip().into());
+    let name = rustls::pki_types::ServerName::IpAddress(addr.ip().into());
     let conn = rustls::ClientConnection::new(Arc::new(cfg), name).map_err(|e| e.to_string())?;
     let mut tls = rustls::StreamOwned::new(conn, tcp);
-    // The handshake, with the long timeout; then short reads.
     while tls.conn.is_handshaking() {
         tls.conn
             .complete_io(&mut tls.sock)
-            .map_err(|e| format!("couldn't connect securely to {} ({e})", d.name))?;
+            .map_err(|e| e.to_string())?;
     }
+    Ok(tls)
+}
+
+/// Probe whether `addr` speaks CASTV2 over TLS.
+/// On port 8009, a completed TLS handshake suffices; on non-default ports,
+/// we also require a valid CASTV2 heartbeat reply so plain HTTPS services
+/// are not misclassified as Chromecasts.
+pub(crate) fn probe(addr: SocketAddr) -> bool {
+    let Ok(mut tls) = connect_tls(addr, Duration::from_secs(2), false) else {
+        return false;
+    };
+    if addr.port() == 8009 {
+        return true;
+    }
+    let ping = Message {
+        source: ME.into(),
+        dest: RECEIVER.into(),
+        ns: NS_HEARTBEAT.into(),
+        payload: json!({"type": "PING"}).to_string(),
+    };
+    if tls.write_all(&ping.encode()).is_err() || tls.flush().is_err() {
+        return false;
+    }
+    let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(1500)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        match tls.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                match take_messages(&mut buf) {
+                    Ok(msgs) if !msgs.is_empty() => return true,
+                    Ok(_) => {}
+                    Err(_) => return false,
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn connect(d: &Device) -> Result<Tls, String> {
+    let tls = connect_tls(d.addr, Duration::from_secs(5), true)
+        .map_err(|e| format!("couldn't connect securely to {} ({e})", d.name))?;
     let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(100)));
     Ok(tls)
 }
@@ -201,7 +320,8 @@ struct Cast<'a> {
     /// The receiver app's address and session, once it runs.
     transport: Option<String>,
     app_session: Option<String>,
-    launching: bool,
+    /// When `LAUNCH` was sent, if we are waiting for it.
+    launching: Option<Instant>,
     /// Waiting for the receiver app.
     pending: Option<Box<Media>>,
     media_session: Option<i64>,
@@ -217,7 +337,7 @@ pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String
         request: 1,
         transport: None,
         app_session: None,
-        launching: false,
+        launching: None,
         pending: None,
         media_session: None,
         load_request: 0,
@@ -258,6 +378,13 @@ pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String
                 Ok(cmd) => c.command(cmd)?,
                 Err(TryRecvError::Empty) => break,
             }
+        }
+        if c.launching.is_some_and(|t| t.elapsed() >= LAUNCH_TIMEOUT) {
+            c.launching = None;
+            if let Some(m) = c.pending.take() {
+                c.load_id = m.id;
+            }
+            c.failed("it didn't start its player".into());
         }
         if heard.elapsed() > Duration::from_secs(20) {
             return Err(format!("{} stopped answering", d.name));
@@ -310,7 +437,12 @@ impl Cast<'_> {
 
     fn command(&mut self, cmd: Cmd) -> Result<(), String> {
         match cmd {
-            Cmd::Load(m) => {
+            Cmd::Load(mut m) => {
+                if !m.start.is_finite() {
+                    m.start = 0.0;
+                } else {
+                    m.start = m.start.max(0.0);
+                }
                 update(self.status, |s| {
                     s.phase = Phase::Loading;
                     s.id = m.id;
@@ -321,8 +453,8 @@ impl Cast<'_> {
                     return self.load(&m);
                 }
                 self.pending = Some(m);
-                if !self.launching {
-                    self.launching = true;
+                if self.launching.is_none_or(|t| t.elapsed() >= LAUNCH_TIMEOUT) {
+                    self.launching = Some(Instant::now());
                     self.ask(
                         RECEIVER,
                         NS_RECEIVER,
@@ -333,12 +465,14 @@ impl Cast<'_> {
             }
             Cmd::Play => self.media(json!({"type": "PLAY"})),
             Cmd::Pause => self.media(json!({"type": "PAUSE"})),
-            Cmd::Seek(t) => self.media(json!({"type": "SEEK", "currentTime": t})),
+            Cmd::Seek(t) if !t.is_finite() => Ok(()),
+            Cmd::Seek(t) => self.media(json!({"type": "SEEK", "currentTime": t.max(0.0)})),
+            Cmd::Volume(v) if !v.is_finite() => Ok(()),
             Cmd::Volume(v) => self
                 .ask(
                     RECEIVER,
                     NS_RECEIVER,
-                    json!({"type": "SET_VOLUME", "volume": {"level": v}}),
+                    json!({"type": "SET_VOLUME", "volume": {"level": v.clamp(0.0, 1.0)}}),
                 )
                 .map(|_| ()),
             Cmd::Mute(m) => self
@@ -403,7 +537,7 @@ impl Cast<'_> {
             }
             (NS_RECEIVER, "RECEIVER_STATUS") => self.receiver_status(&v["status"])?,
             (NS_RECEIVER, "LAUNCH_ERROR") => {
-                self.launching = false;
+                self.launching = None;
                 if let Some(m) = self.pending.take() {
                     self.load_id = m.id;
                 }
@@ -428,6 +562,7 @@ impl Cast<'_> {
     /// The receiver app went away: another app took over, or the TV's remote
     /// stopped it.
     fn gone(&mut self) {
+        self.launching = None;
         self.transport = None;
         self.app_session = None;
         self.media_session = None;
@@ -447,8 +582,8 @@ impl Cast<'_> {
             .and_then(|a| a.iter().find(|a| a["appId"] == APP));
         match ours.and_then(|a| Some((a["transportId"].as_str()?, a["sessionId"].as_str()?))) {
             // Before our own launch, someone else may be using the same app.
-            Some((t, s)) if self.launching => {
-                self.launching = false;
+            Some((t, s)) if self.launching.is_some() => {
+                self.launching = None;
                 self.transport = Some(t.to_owned());
                 self.app_session = Some(s.to_owned());
                 self.send(t, NS_CONNECTION, json!({"type": "CONNECT", "origin": {}}))?;
@@ -575,6 +710,32 @@ mod tests {
             ]),
             None
         );
+        // Truncated wire types 5 (fixed32) and 1 (fixed64) must fail cleanly.
+        for n in 0..4 {
+            let mut v = vec![0x0D]; // field 1, wire type 5
+            v.resize(1 + n, 0);
+            assert_eq!(Message::decode(&v), None);
+        }
+        assert!(Message::decode(&[0x0D, 1, 2, 3, 4]).is_some());
+        for n in 0..8 {
+            let mut v = vec![0x09]; // field 1, wire type 1
+            v.resize(1 + n, 0);
+            assert_eq!(Message::decode(&v), None);
+        }
+        assert!(Message::decode(&[0x09, 1, 2, 3, 4, 5, 6, 7, 8]).is_some());
+    }
+
+    #[test]
+    fn tofu_pinning() {
+        let provider = crate::tls::provider();
+        let fp1 = sha256_cert(&provider, b"cert-a").unwrap();
+        let fp2 = sha256_cert(&provider, b"cert-b").unwrap();
+        assert_ne!(fp1, fp2);
+        let mut pins = HashMap::new();
+        assert!(check_tofu_pin(&mut pins, "192.168.1.30:8009", fp1).is_ok());
+        assert!(check_tofu_pin(&mut pins, "192.168.1.30:8009", fp1).is_ok());
+        assert!(check_tofu_pin(&mut pins, "192.168.1.30:8009", fp2).is_err());
+        assert!(check_tofu_pin(&mut pins, "192.168.1.31:8009", fp2).is_ok());
     }
 
     #[test]

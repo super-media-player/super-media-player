@@ -16,11 +16,14 @@
 use std::path::{Path, PathBuf};
 
 use crate::artist::{
-    begin_lookup, fresh_miss, http_get, json_string_field, lookup_failed, url_encode,
+    begin_lookup, fresh_miss, http_get, http_get_no_redirect, is_deezer_image_url,
+    json_string_field, lookup_failed, url_encode,
 };
 
 const COVER_NAMES: &[&str] = &["cover", "folder", "front", "albumart", "album"];
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+const MAX_EMBEDDED_COVER: usize = 20 * 1024 * 1024;
+const MAX_LRC_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The song, as far as the lookup needs it (from mpv's metadata).
 #[derive(Clone, Debug, Default)]
@@ -128,7 +131,15 @@ fn parse_stamp(s: &str) -> Option<f64> {
     let m: u32 = m.trim().parse().ok()?;
     let rest = rest.replacen(':', ".", 1);
     let secs: f64 = rest.trim().parse().ok()?;
-    (secs < 60.0).then(|| f64::from(m) * 60.0 + secs)
+    (secs.is_finite() && (0.0..60.0).contains(&secs)).then(|| f64::from(m) * 60.0 + secs)
+}
+
+fn read_lrc_file(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_LRC_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
 }
 
 /// Gather what there is for the song. Blocking.
@@ -149,7 +160,7 @@ pub fn lookup(q: &Query) -> Info {
                     .iter()
                     .find(|p| p.pic_type() == lofty::picture::PictureType::CoverFront)
                     .or_else(|| pics.first());
-                if let Some(p) = pic {
+                if let Some(p) = pic.filter(|p| p.data().len() <= MAX_EMBEDDED_COVER) {
                     info.cover = cache_bytes("covers", p.data());
                 }
             }
@@ -163,7 +174,7 @@ pub fn lookup(q: &Query) -> Info {
     }
 
     info.lyrics = local
-        .then(|| std::fs::read_to_string(Path::new(&q.path).with_extension("lrc")).ok())
+        .then(|| read_lrc_file(&Path::new(&q.path).with_extension("lrc")))
         .flatten()
         .and_then(|t| Lyrics::parse(&t))
         .or_else(|| embedded_lyrics.and_then(|t| Lyrics::parse(&t)))
@@ -223,8 +234,7 @@ fn cache_bytes(kind: &str, bytes: &[u8]) -> Option<PathBuf> {
         .join(kind)
         .join(format!("{name}.{ext}"));
     if !path.exists() {
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        std::fs::write(&path, bytes).ok()?;
+        crate::process::atomic_write(&path, bytes, false).ok()?;
     }
     Some(path)
 }
@@ -232,14 +242,15 @@ fn cache_bytes(kind: &str, bytes: &[u8]) -> Option<PathBuf> {
 /// A cache file for a lookup by text key; `Some(None)` = looked up before,
 /// nothing found.
 fn cached(kind: &str, key: &str, ext: &str) -> (Option<PathBuf>, Option<Option<Vec<u8>>>) {
-    let safe: String = key
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '_' })
-        .take(120)
-        .collect();
+    use sha2::{Digest, Sha256};
+    let norm = key.trim().to_lowercase();
+    if norm.is_empty() {
+        return (None, None);
+    }
+    let hash = Sha256::digest(norm.as_bytes());
+    let name: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
     let Some(path) =
-        crate::settings::cache_dir().map(|d| d.join(kind).join(format!("{safe}.{ext}")))
+        crate::settings::cache_dir().map(|d| d.join(kind).join(format!("{name}.{ext}")))
     else {
         return (None, None);
     };
@@ -259,10 +270,7 @@ fn store(path: Option<&Path>, bytes: Option<&[u8]>) {
         return;
     }
     if let Some(path) = path {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, bytes.unwrap_or_default());
+        let _ = crate::process::atomic_write(path, bytes.unwrap_or_default(), false);
     }
 }
 
@@ -282,11 +290,10 @@ fn deezer_album_cover(artist: &str, album: &str) -> Option<PathBuf> {
             url_encode(&q)
         ))?;
         let pic = json_string_field(&json, "cover_big")?;
-        let host = pic.strip_prefix("https://")?.split('/').next()?;
-        if !(host == "dzcdn.net" || host.ends_with(".dzcdn.net") || host.ends_with(".deezer.com")) {
+        if !is_deezer_image_url(&pic) {
             return None;
         }
-        let img = http_get(&pic, 8 << 20)?;
+        let img = http_get_no_redirect(&pic, 8 << 20)?;
         (img.starts_with(&[0xFF, 0xD8, 0xFF]) || img.starts_with(b"\x89PNG")).then_some(img)
     })();
     store(path.as_deref(), found.as_deref());
@@ -360,10 +367,12 @@ fn wikipedia_summary(artist: &str) -> Option<String> {
             .to_lowercase();
         let extract = json_string_field(&json, "extract")?;
         let first = extract.to_lowercase();
-        let musical = MUSIC_WORDS.iter().any(|w| {
-            desc.split(|c: char| !c.is_alphanumeric()).any(|x| x == *w)
-                || first.contains(&format!(" {w}"))
-        });
+        let has_word = |text: &str, w: &str| {
+            text.split(|c: char| !c.is_alphanumeric()).any(|x| x == w)
+        };
+        let musical = MUSIC_WORDS
+            .iter()
+            .any(|w| has_word(&desc, w) || has_word(&first, w));
         musical.then_some(extract)
     })();
     store(path.as_deref(), found.as_deref().map(str::as_bytes));
@@ -385,6 +394,10 @@ mod tests {
         assert_eq!(l.line_at(5.0), None);
         assert_eq!(l.line_at(12.6), Some(1));
         assert_eq!(l.line_at(100.0), Some(3));
+        assert_eq!(parse_stamp("00:-5.0"), None);
+        assert_eq!(parse_stamp("00:-inf"), None);
+        assert_eq!(parse_stamp("00:NaN"), None);
+        assert_eq!(parse_stamp("00:60.0"), None);
     }
 
     #[test]

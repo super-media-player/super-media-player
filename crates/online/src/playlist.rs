@@ -1,6 +1,7 @@
 //! Playlist files, the same on every system: M3U / M3U8, PLS and XSPF are
 //! read, M3U and XSPF written.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Extensions read as playlists.
@@ -54,25 +55,70 @@ pub fn parse(bytes: &[u8], base: &Path) -> Vec<Entry> {
     }
 }
 
-fn resolve(item: &str, base: &Path) -> String {
+fn resolve(item: &str, base: &Path) -> Option<String> {
     let item = item.trim();
-    if let Some(rest) = item.strip_prefix("file://") {
-        let rest = percent_decode(rest.strip_prefix("localhost").unwrap_or(rest));
-        // "file:///C:/Music/a.mp3"
-        let drive = rest.strip_prefix('/').filter(|r| has_drive(r));
-        return drive.map_or(rest.clone(), str::to_owned);
+    if item.is_empty() || item.contains('\0') {
+        return None;
+    }
+    if item
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        let rest = &item[7..];
+        if rest.is_empty() {
+            return None;
+        }
+        let local = if rest
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+        {
+            Some(&rest[9..])
+        } else if rest.starts_with('/') {
+            Some(rest)
+        } else {
+            None
+        };
+        let path = if let Some(local) = local {
+            let decoded = percent_decode(local);
+            // "file:///C:/Music/a.mp3"
+            decoded
+                .strip_prefix('/')
+                .filter(|r| has_drive(r))
+                .map_or(decoded.clone(), str::to_owned)
+        } else if has_drive(rest) {
+            percent_decode(rest)
+        } else {
+            // Windows UNC: "file://server/share/a.mp3" -> "//server/share/a.mp3"
+            format!("//{}", percent_decode(rest))
+        };
+        return (!path.is_empty() && !path.contains('\0')).then_some(path);
     }
     if item.contains("://") {
-        return item.to_owned();
+        return crate::link(item);
     }
-    // Windows-made playlists: backslashes.
-    let item = item.replace('\\', "/");
-    let p = Path::new(&item);
-    if p.is_absolute() || has_drive(&item) {
-        item
+    // Convert backslashes on Windows or when the path looks Windows-style
+    // (drive letter, UNC, or relative path with no forward slashes), without
+    // corrupting Unix paths that contain a literal backslash.
+    let is_win_drive_backslash = {
+        let b = item.as_bytes();
+        b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+    };
+    let is_win_unc = item.starts_with("\\\\");
+    let looks_windows = cfg!(windows)
+        || is_win_drive_backslash
+        || is_win_unc
+        || (item.contains('\\') && !item.contains('/'));
+    let item: std::borrow::Cow<'_, str> = if looks_windows {
+        std::borrow::Cow::Owned(item.replace('\\', "/"))
     } else {
-        let item = item.strip_prefix("./").unwrap_or(&item);
-        base.join(item).to_string_lossy().into_owned()
+        std::borrow::Cow::Borrowed(item)
+    };
+    let p = Path::new(item.as_ref());
+    if p.is_absolute() || has_drive(&item) || item.starts_with("//") {
+        Some(item.into_owned())
+    } else {
+        let rel = item.strip_prefix("./").unwrap_or(&item);
+        Some(base.join(rel).to_string_lossy().into_owned())
     }
 }
 
@@ -93,10 +139,10 @@ fn parse_m3u(text: &str, base: &Path) -> Vec<Entry> {
         if let Some(info) = line.strip_prefix("#EXTINF:") {
             name = extinf_title(info);
         } else if !line.is_empty() && !line.starts_with('#') {
-            list.push(Entry {
-                file: resolve(line, base),
-                title: name.take(),
-            });
+            let title = name.take();
+            if let Some(file) = resolve(line, base) {
+                list.push(Entry { file, title });
+            }
         }
     }
     list
@@ -116,67 +162,97 @@ fn extinf_title(info: &str) -> Option<String> {
 
 fn parse_pls(text: &str, base: &Path) -> Vec<Entry> {
     let mut items: Vec<(u32, String)> = Vec::new();
-    let mut titles = Vec::new();
+    let mut titles: HashMap<u32, String> = HashMap::new();
     for line in text.lines() {
         let Some((key, value)) = line.trim().split_once('=') else {
             continue;
         };
-        let key = key.trim().to_lowercase();
+        let key = key.trim().to_ascii_lowercase();
         let number = |word: &str| key.strip_prefix(word)?.parse::<u32>().ok();
         if let Some(n) = number("file") {
-            items.push((n, resolve(value, base)));
-        } else if let Some(n) = number("title") {
-            titles.push((n, title(value)));
+            if let Some(file) = resolve(value, base) {
+                items.push((n, file));
+            }
+        } else if let Some(n) = number("title")
+            && let Some(t) = title(value)
+        {
+            titles.entry(n).or_insert(t);
         }
     }
     items.sort_by_key(|i| i.0);
-    let title_of = |n: u32| titles.iter().find(|t| t.0 == n)?.1.clone();
     items
         .into_iter()
         .map(|(n, file)| Entry {
             file,
-            title: title_of(n),
+            title: titles.get(&n).cloned(),
         })
         .collect()
 }
 
 fn parse_xspf(text: &str, base: &Path) -> Vec<Entry> {
-    let inside = |text: &str, tag: &str| {
-        let from = text.find(&format!("<{tag}>"))? + tag.len() + 2;
-        let length = text[from..].find(&format!("</{tag}>"))?;
-        Some(xml_unescape(text[from..from + length].trim()))
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
     };
-    text.split("<track>")
-        .skip(1)
-        .filter_map(|track| {
-            let location = inside(track, "location")?;
+    let mut out = Vec::new();
+    for track_list in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "trackList")
+    {
+        for track in track_list
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "track")
+        {
+            let child_text = |tag: &str| -> Option<String> {
+                let node = track
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == tag)?;
+                let text: String = node
+                    .children()
+                    .filter(|c| c.is_text())
+                    .filter_map(|c| c.text())
+                    .collect();
+                Some(text)
+            };
+            let Some(raw_location) = child_text("location") else {
+                continue;
+            };
+            let location = raw_location.trim();
+            if location.is_empty() {
+                continue;
+            }
             // Relative ones are web addresses too: "a%20b.mp3".
             let file = if location.contains("://") {
-                resolve(&location, base)
+                resolve(location, base)
             } else {
-                resolve(&percent_decode(&location), base)
+                resolve(&percent_decode(location), base)
             };
-            Some(Entry {
+            let Some(file) = file else {
+                continue;
+            };
+            out.push(Entry {
                 file,
-                title: inside(track, "title").and_then(|t| title(&t)),
-            })
-        })
-        .collect()
-}
-
-fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+                title: child_text("title").and_then(|t| title(&t)),
+            });
+        }
+    }
+    out
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            // Strip XML 1.0-illegal control characters.
+            '\u{00}'..='\u{08}' | '\u{0B}' | '\u{0C}' | '\u{0E}'..='\u{1F}' => continue,
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn percent_decode(s: &str) -> String {
@@ -203,6 +279,9 @@ pub fn percent_decode(s: &str) -> String {
 pub fn write_m3u(entries: &[Entry]) -> String {
     let mut out = String::from("#EXTM3U\n");
     for e in entries {
+        if e.file.contains(['\r', '\n', '\0']) {
+            continue;
+        }
         if let Some(t) = &e.title {
             out.push_str(&format!("#EXTINF:-1,{}\n", t.replace(['\n', '\r'], " ")));
         }
@@ -240,12 +319,8 @@ pub fn relative_to(entries: &[Entry], folder: &Path) -> Vec<Entry> {
         .collect()
 }
 
-fn uri(file: &str) -> String {
-    if file.contains("://") {
-        return file.to_owned();
-    }
-    let mut out = String::from("file://");
-    for b in file.bytes() {
+fn percent_encode_path(path: &str, out: &mut String) {
+    for b in path.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char)
@@ -253,6 +328,38 @@ fn uri(file: &str) -> String {
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
+}
+
+fn uri(file: &str) -> String {
+    if file.contains("://") {
+        return file.to_owned();
+    }
+    let b = file.as_bytes();
+    // Windows drive path: "C:/Music/a b.mp3" or "C:\Music\a b.mp3" -> "file:///C:/Music/a%20b.mp3"
+    if b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\') {
+        let mut out = String::from("file:///");
+        out.push(b[0] as char);
+        out.push(':');
+        let rest = file[2..].replace('\\', "/");
+        percent_encode_path(&rest, &mut out);
+        return out;
+    }
+    // Windows UNC path: "//server/share/a b.mp3" -> "file://server/share/a%20b.mp3"
+    if file.starts_with("//") || file.starts_with("\\\\") {
+        let mut out = String::from("file://");
+        let rest = file[2..].replace('\\', "/");
+        percent_encode_path(&rest, &mut out);
+        return out;
+    }
+    // Unix absolute path: "/m/a b.mp3" -> "file:///m/a%20b.mp3"
+    if file.starts_with('/') {
+        let mut out = String::from("file://");
+        percent_encode_path(file, &mut out);
+        return out;
+    }
+    // Relative path: keep relative (RFC 8089 forbids relative file:// URIs).
+    let mut out = String::with_capacity(file.len());
+    percent_encode_path(file, &mut out);
     out
 }
 
@@ -312,13 +419,122 @@ mod tests {
             read(pls),
             [entry("/music/a.mp3", "A"), entry("/music/b.mp3", "")]
         );
-        let xspf = "<?xml?><playlist><title>No</title><trackList><track><title>A</title>\
+        let xspf = "<?xml version=\"1.0\"?><playlist><title>No</title><trackList><track><title>A</title>\
             <location>a%20b.mp3</location></track></trackList></playlist>";
         assert_eq!(read(xspf), [entry("/music/a b.mp3", "A")]);
         assert_eq!(read(""), []);
         // Broken ones don't hurt.
         assert_eq!(read("#EXTINF\n<track>"), [entry("/music/<track>", "")]);
         assert_eq!(read("<track><location>x"), []);
+    }
+
+    #[test]
+    fn xspf_xml_features_and_escaping() {
+        let xspf = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <xspf:playlist version="1" xmlns:xspf="http://xspf.org/ns/0/">
+          <xspf:trackList>
+            <!-- comment between tracks -->
+            <xspf:track id="1">
+              <xspf:location xml:space="preserve"><![CDATA[https://example.com/a&b]]></xspf:location>
+              <xspf:title>Rock &#38; <!-- mid --> Roll &#x21;</xspf:title>
+            </xspf:track>
+            <xspf:track>
+              <xspf:location>FILE://LOCALHOST/C:/Music/song%201.mp3</xspf:location>
+              <xspf:title>Win</xspf:title>
+            </xspf:track>
+          </xspf:trackList>
+        </xspf:playlist>"#;
+        assert_eq!(
+            read(xspf),
+            [
+                entry("https://example.com/a&b", "Rock &  Roll !"),
+                entry("C:/Music/song 1.mp3", "Win"),
+            ]
+        );
+
+        // xml_escape strips XML 1.0-illegal control characters so output parses cleanly.
+        let with_ctrl = [entry("/m/a.mp3", "A\u{0000}\u{0007}\u{000B}\u{001F}B")];
+        let written = write_xspf(&with_ctrl);
+        assert_eq!(read(&written), [entry("/m/a.mp3", "AB")]);
+    }
+
+    #[test]
+    fn rejects_unsafe_protocols_in_playlists() {
+        let m3u = "#EXTM3U\n\
+            #EXTINF:-1,Bad1\nfdclose://3\n\
+            #EXTINF:-1,Bad2\nedl://%5%/etc/x\n\
+            #EXTINF:-1,Bad3\nlavfi://testsrc\n\
+            #EXTINF:-1,Bad4\nmemory://#EXTM3U\n\
+            #EXTINF:-1,Bad5\nfd://0\n\
+            #EXTINF:-1,Bad6\nav://lavfi:sine\n\
+            #EXTINF:-1,Bad7\nhex://00\n\
+            #EXTINF:-1,Bad8\nmf://*.png\n\
+            #EXTINF:-1,Bad9\nappending://a\n\
+            #EXTINF:-1,Good\nhttps://radio.example/live\n";
+        assert_eq!(read(m3u), [entry("https://radio.example/live", "Good")]);
+
+        let pls = "[playlist]\nFile1=edl://abc\nTitle1=Bad\nFile2=https://radio.example/ok\nTitle2=OK\n";
+        assert_eq!(read(pls), [entry("https://radio.example/ok", "OK")]);
+
+        let xspf = "<?xml version=\"1.0\"?><playlist><trackList>\
+            <track><location>lavfi://sine</location><title>Bad</title></track>\
+            <track><location>https://radio.example/ok</location><title>OK</title></track>\
+            </trackList></playlist>";
+        assert_eq!(read(xspf), [entry("https://radio.example/ok", "OK")]);
+    }
+
+    #[test]
+    fn file_uris_unc_and_unix_backslashes() {
+        // Case-insensitive file:// and Windows UNC paths.
+        let m3u = "FILE:///a%20b.ogg\nFile://LOCALHOST/C:/e.mp3\nfile://server/share/a%20b.mp3\n\
+            \\\\server\\share\\c.mp3\n/abs/AC\\DC.mp3\nalbum/AC\\DC.mp3\n";
+        assert_eq!(
+            read(m3u),
+            [
+                entry("/a b.ogg", ""),
+                entry("C:/e.mp3", ""),
+                entry("//server/share/a b.mp3", ""),
+                entry("//server/share/c.mp3", ""),
+                entry("/abs/AC\\DC.mp3", ""),
+                entry("/music/album/AC\\DC.mp3", ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn uri_formatting_and_m3u_newline_sanitization() {
+        // Relative paths must not get a file:// prefix.
+        assert_eq!(uri("a b.mp3"), "a%20b.mp3");
+        assert_eq!(uri("sub/a & b.mp3"), "sub/a%20%26%20b.mp3");
+        // Windows drive paths format as RFC 8089 file:///C:/... with ':' unencoded.
+        assert_eq!(uri("C:/Music/a b.mp3"), "file:///C:/Music/a%20b.mp3");
+        assert_eq!(uri("C:\\Music\\a b.mp3"), "file:///C:/Music/a%20b.mp3");
+        // UNC paths format as file://server/share/...
+        assert_eq!(uri("//server/share/a b.mp3"), "file://server/share/a%20b.mp3");
+        // Unix absolute paths format as file:///...
+        assert_eq!(uri("/m/a b.mp3"), "file:///m/a%20b.mp3");
+
+        // XSPF round-trip with relative and Windows drive paths.
+        let win_and_rel = [entry("C:/Music/a b.mp3", "Win"), entry("sub/a b.mp3", "Rel")];
+        let xspf = write_xspf(&win_and_rel);
+        assert!(xspf.contains("<location>file:///C:/Music/a%20b.mp3</location>"));
+        assert!(xspf.contains("<location>sub/a%20b.mp3</location>"));
+        assert_eq!(
+            read(&xspf),
+            [
+                entry("C:/Music/a b.mp3", "Win"),
+                entry("/music/sub/a b.mp3", "Rel"),
+            ]
+        );
+
+        // write_m3u drops entries containing \r or \n in file path to prevent injection.
+        let entries = [
+            entry("/m/ok.mp3", "OK"),
+            entry("/m/bad.mp3\n#EXTINF:-1,Injected\nhttps://evil/x", "Injected"),
+            entry("/m/cr.mp3\rhttps://evil/y", "CR"),
+        ];
+        let m3u = write_m3u(&entries);
+        assert_eq!(read(&m3u), [entry("/m/ok.mp3", "OK")]);
     }
 
     #[test]

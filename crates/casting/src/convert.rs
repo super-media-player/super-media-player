@@ -10,9 +10,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(all(unix, not(target_os = "android")))]
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 #[cfg(all(unix, not(target_os = "android")))]
@@ -112,6 +111,11 @@ enum Place {
     Site,
 }
 
+/// Streaming URI schemes FFmpeg is allowed to open directly as `Place::Pieces`.
+const STREAM_SCHEMES: &[&str] = &[
+    "http", "https", "rtsp", "rtmp", "rtmps", "mms", "mmsh", "srt",
+];
+
 impl Source {
     fn place(&self) -> Result<Place, String> {
         let p = self.path.as_str();
@@ -131,11 +135,18 @@ impl Source {
                 "Discs can't be cast directly: rip the disc first, then cast the file.".into(),
             );
         }
-        if !p.contains("://") {
+        let Some((scheme, _)) = p.split_once("://") else {
             return Ok(Place::File);
-        }
-        if !(p.starts_with("http://") || p.starts_with("https://")) {
-            return Ok(Place::Pieces);
+        };
+        let is_http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+        if !is_http {
+            if STREAM_SCHEMES
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s))
+            {
+                return Ok(Place::Pieces);
+            }
+            return Err(format!("This link type ({scheme}://) can't be cast."));
         }
         if !self.stream.is_empty() && self.stream != p {
             return Ok(Place::Site);
@@ -362,6 +373,9 @@ fn plays_audio(t: &Target, codec: &str) -> bool {
     }
 }
 
+/// Whether the hidden mpv encoder is supported on this platform.
+const CAN_MPV: bool = cfg!(all(unix, not(target_os = "android")));
+
 /// How to send `src` to `t`. `attempt`: 0 first; 1 and 2 after the device
 /// refused the try before.
 pub fn plan(
@@ -372,6 +386,18 @@ pub fn plan(
     attempt: u8,
     ffmpeg: bool,
 ) -> Result<Plan, String> {
+    plan_with_mpv(src, t, quality, burn_text, attempt, ffmpeg, CAN_MPV)
+}
+
+fn plan_with_mpv(
+    src: &Source,
+    t: &Target,
+    quality: Quality,
+    burn_text: bool,
+    attempt: u8,
+    ffmpeg: bool,
+    can_mpv: bool,
+) -> Result<Plan, String> {
     let place = src.place()?;
     if src.video.is_none() && src.audio.is_none() {
         return Err("There is nothing to cast in this file.".into());
@@ -380,7 +406,7 @@ pub fn plan(
     if video.is_none() && src.audio.is_none() {
         return Err("This device only plays sound, and the file has none.".into());
     }
-    let burn = video.is_some()
+    let mut burn = video.is_some()
         && quality != Quality::Original
         && src
             .sub
@@ -415,7 +441,19 @@ pub fn plan(
     }
 
     // Converted.
-    let mpv = burn || place == Place::Site || !ffmpeg;
+    let mpv = if can_mpv {
+        burn || place == Place::Site || !ffmpeg
+    } else {
+        if place == Place::Site {
+            return Err("Web sites can't be cast on this platform.".into());
+        }
+        if !ffmpeg {
+            return Err("Converting this needs the FFmpeg program.".into());
+        }
+        // FFmpeg conversion path does not burn subtitles via libmpv.
+        burn = false;
+        false
+    };
     let untouched = !mpv
         && quality == Quality::Auto
         && [
@@ -439,7 +477,12 @@ pub fn plan(
             None => (Container::Mp3, Some("audio/mpeg".into())),
         },
     };
-    let mime = mime.unwrap_or_else(|| "video/mpeg".into());
+    let mime = mime.unwrap_or_else(|| match container {
+        Container::Mp4 => "video/mp4".into(),
+        Container::Ts => "video/mpeg".into(),
+        Container::Mp3 => "audio/mpeg".into(),
+        Container::Flac => "audio/flac".into(),
+    });
     let video_out = match video {
         None => VideoOut::None,
         Some(v) => {
@@ -531,6 +574,24 @@ pub fn set_tools(tools: Tools) {
     let _ = TOOLS.set(tools);
 }
 
+fn is_executable(p: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// A program of FFmpeg's, where one is installed.
 pub fn program(name: &str) -> Option<PathBuf> {
     if let Some(t) = TOOLS.get() {
@@ -549,7 +610,7 @@ pub fn program(name: &str) -> Option<PathBuf> {
     };
     std::env::split_paths(&dirs)
         .map(|d| d.join(&exe))
-        .find(|p| p.is_file())
+        .find(|p| is_executable(p))
 }
 
 /// How FFmpeg should open `path`: a file name must not look like a protocol.
@@ -561,17 +622,30 @@ fn input(path: &str) -> String {
     }
 }
 
+/// Allowed FFmpeg input protocols for remote URLs (blocks `file:`, `concat:`, etc.).
+const REMOTE_PROTOCOL_WHITELIST: &str =
+    "http,https,tcp,tls,crypto,rtsp,rtmp,rtmps,mms,mmsh,srt,data";
+
 /// Options for FFmpeg to open `path`, which come before it.
 fn input_options(src: &Source, path: &str) -> Vec<String> {
     let mut a = Vec::new();
-    if !path.starts_with("http") {
+    if !path.contains("://") {
         return a;
     }
-    if path.starts_with("https")
-        && let Some(f) = TOOLS.get().and_then(|t| t.certificates.as_ref())
-    {
+    a.extend([
+        "-protocol_whitelist".into(),
+        REMOTE_PROTOCOL_WHITELIST.into(),
+    ]);
+    let is_http = path.starts_with("http://");
+    let is_https = path.starts_with("https://");
+    if !(is_http || is_https) {
+        return a;
+    }
+    if is_https {
         a.extend(["-tls_verify".into(), "1".into()]);
-        a.extend(["-ca_file".into(), f.to_string_lossy().into_owned()]);
+        if let Some(f) = TOOLS.get().and_then(|t| t.certificates.as_ref()) {
+            a.extend(["-ca_file".into(), f.to_string_lossy().into_owned()]);
+        }
     }
     // YouTube's servers send one long answer about as slowly as it plays, and
     // parts of it ten times faster. (Older FFmpegs can't ask for parts.)
@@ -580,8 +654,19 @@ fn input_options(src: &Source, path: &str) -> Vec<String> {
         a.extend(["-request_size".into(), (10 << 20).to_string()]);
     }
     if src.file.is_none() && !src.headers.is_empty() {
-        let lines = src.headers.iter().map(|(n, v)| format!("{n}: {v}\r\n"));
-        a.extend(["-headers".into(), lines.collect()]);
+        let lines: String = src
+            .headers
+            .iter()
+            .filter(|(n, v)| {
+                !n.is_empty()
+                    && !n.contains(['\r', '\n', '\0', ':'])
+                    && !v.contains(['\r', '\n', '\0'])
+            })
+            .map(|(n, v)| format!("{n}: {v}\r\n"))
+            .collect();
+        if !lines.is_empty() {
+            a.extend(["-headers".into(), lines]);
+        }
     }
     a
 }
@@ -605,7 +690,8 @@ pub fn keyframe_near(src: &Source, start: f64, from: f64) -> Option<f64> {
     }
     // Read so many seconds on. Over the internet that takes a while, and the
     // keyframe before `start` comes along anyway.
-    let far = src.path.starts_with("http") && src.file.is_none();
+    let far = (src.path.starts_with("http://") || src.path.starts_with("https://"))
+        && src.file.is_none();
     let on = if far { 5 } else { 12 };
     let text = run_text(
         crate::command(program("ffprobe")?)
@@ -897,20 +983,30 @@ fn mpv_options(job: &Job, fd: i32) -> Vec<(String, String)> {
 /// A conversion under way, read as it is made. Dropping it stops it.
 pub struct Encoder {
     out: Box<dyn Read + Send>,
-    child: Option<Child>,
+    child: Option<Arc<Mutex<Option<Child>>>>,
+    done: Option<Arc<(Mutex<bool>, Condvar)>>,
     stop: Arc<AtomicBool>,
 }
 
 impl Encoder {
     pub fn start(job: &Job) -> Result<Self, String> {
+        Self::start_inner(job, None)
+    }
+
+    /// Start converting, automatically killing the encoder if `cancel` flips to `true`.
+    pub fn start_cancellable(job: &Job, cancel: Arc<AtomicBool>) -> Result<Self, String> {
+        Self::start_inner(job, Some(cancel))
+    }
+
+    fn start_inner(job: &Job, cancel: Option<Arc<AtomicBool>>) -> Result<Self, String> {
         if job.plan.mpv {
-            Self::mpv(job)
+            Self::mpv(job, cancel)
         } else {
-            Self::ffmpeg(job)
+            Self::ffmpeg(job, cancel)
         }
     }
 
-    fn ffmpeg(job: &Job) -> Result<Self, String> {
+    fn ffmpeg(job: &Job, cancel: Option<Arc<AtomicBool>>) -> Result<Self, String> {
         let exe = program("ffmpeg").ok_or("FFmpeg isn't installed")?;
         let mut child = crate::command(exe)
             .args(ffmpeg_args(job))
@@ -921,25 +1017,54 @@ impl Encoder {
             .map_err(|e| e.to_string())?;
         let out = child.stdout.take().ok_or("no output")?;
         if let Some(err) = child.stderr.take() {
+            // Drain all stderr lines to EOF so FFmpeg is never killed by SIGPIPE.
             std::thread::spawn(move || {
-                for l in std::io::BufRead::lines(std::io::BufReader::new(err))
+                for (i, l) in std::io::BufRead::lines(std::io::BufReader::new(err))
                     .map_while(Result::ok)
-                    .take(50)
+                    .enumerate()
                 {
-                    log::info!("cast: ffmpeg: {l}");
+                    if i < 50 {
+                        log::info!("cast: ffmpeg: {l}");
+                    }
                 }
             });
         }
+        let child = Arc::new(Mutex::new(Some(child)));
+        let done = cancel.map(|cancel| {
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
+            let child_ref = child.clone();
+            let done_ref = done.clone();
+            std::thread::spawn(move || {
+                let (lock, cvar) = &*done_ref;
+                let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*finished {
+                    if cancel.load(Ordering::Relaxed) {
+                        if let Ok(mut guard) = child_ref.lock()
+                            && let Some(c) = guard.as_mut()
+                        {
+                            let _ = c.kill();
+                        }
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(finished, Duration::from_millis(100))
+                        .unwrap_or_else(|e| e.into_inner());
+                    finished = guard;
+                }
+            });
+            done
+        });
         Ok(Self {
             out: Box::new(out),
             child: Some(child),
+            done,
             stop: Arc::default(),
         })
     }
 
     // Android's mpv brings no encoders.
     #[cfg(all(unix, not(target_os = "android")))]
-    fn mpv(job: &Job) -> Result<Self, String> {
+    fn mpv(job: &Job, cancel: Option<Arc<AtomicBool>>) -> Result<Self, String> {
         use std::os::fd::AsRawFd;
         // A socket rather than a pipe: reads from it can time out.
         let (reader, writer) = std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
@@ -981,7 +1106,9 @@ impl Encoder {
         let st = stop.clone();
         std::thread::spawn(move || {
             loop {
-                if st.load(Ordering::Relaxed) {
+                if st.load(Ordering::Relaxed)
+                    || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+                {
                     let _ = player.stop();
                     break;
                 }
@@ -1004,12 +1131,13 @@ impl Encoder {
         Ok(Self {
             out: Box::new(reader),
             child: None,
+            done: None,
             stop,
         })
     }
 
     #[cfg(not(all(unix, not(target_os = "android"))))]
-    fn mpv(_: &Job) -> Result<Self, String> {
+    fn mpv(_: &Job, _: Option<Arc<AtomicBool>>) -> Result<Self, String> {
         Err("Converting this needs the FFmpeg program".into())
     }
 }
@@ -1023,9 +1151,17 @@ impl Read for Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(done) = self.done.take() {
+            let (lock, cvar) = &*done;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *finished = true;
+            cvar.notify_all();
+        }
         // Close our end first, so a writer waiting on us gives up.
         self.out = Box::new(std::io::empty());
-        if let Some(c) = &mut self.child {
+        if let Some(child) = self.child.take()
+            && let Some(mut c) = child.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -1051,14 +1187,55 @@ pub fn parse_time(s: &str) -> Option<f64> {
 }
 
 pub fn strip_markup(s: &str) -> String {
-    let mut out = String::new();
-    let mut depth = 0;
-    for c in s.chars() {
-        match c {
-            '<' | '{' => depth += 1,
-            '>' | '}' if depth > 0 => depth -= 1,
-            _ if depth == 0 => out.push(c),
-            _ => {}
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < s.len() {
+        match bytes[i] {
+            b'<' => {
+                let rest = &s[i + 1..];
+                let starts_like_tag = rest
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace() && c != '<' && c != '>');
+                if starts_like_tag
+                    && let Some(end) = rest.find(['<', '>'])
+                    && rest.as_bytes()[end] == b'>'
+                {
+                    i += 1 + end + 1;
+                    continue;
+                }
+                out.push('<');
+                i += 1;
+            }
+            b'{' => {
+                let mut depth = 0usize;
+                let mut end = None;
+                for (offset, b) in bytes[i..].iter().enumerate() {
+                    match b {
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = Some(i + offset);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(close) = end {
+                    i = close + 1;
+                } else {
+                    out.push('{');
+                    i += 1;
+                }
+            }
+            _ => {
+                let c = s[i..].chars().next().unwrap();
+                out.push(c);
+                i += c.len_utf8();
+            }
         }
     }
     out.trim().to_owned()
@@ -1102,7 +1279,14 @@ pub fn parse_cues(text: &str) -> Vec<Cue> {
     out
 }
 
-/// Text in whatever encoding: UTF-8, UTF-16, else Windows' western one.
+const CP1252_80_9F: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+/// Text in whatever encoding: UTF-8, UTF-16, else Windows-1252.
 fn decode(bytes: &[u8]) -> String {
     match bytes {
         [0xFF, 0xFE, rest @ ..] | [0xFE, 0xFF, rest @ ..] => {
@@ -1121,8 +1305,18 @@ fn decode(bytes: &[u8]) -> String {
                 .collect();
             String::from_utf16_lossy(&units)
         }
-        _ => String::from_utf8(bytes.to_vec())
-            .unwrap_or_else(|_| bytes.iter().map(|&b| b as char).collect()),
+        _ => String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| {
+            bytes
+                .iter()
+                .map(|&b| {
+                    if (0x80..=0x9F).contains(&b) {
+                        CP1252_80_9F[(b - 0x80) as usize]
+                    } else {
+                        b as char
+                    }
+                })
+                .collect()
+        }),
     }
 }
 
@@ -1427,8 +1621,84 @@ mod tests {
             Some("00:00:00,000 --> 00:00:02,500")
         );
         assert_eq!(decode(b"caf\xe9"), "café");
+        assert_eq!(decode(&[0x80, 0x93, 0x94, 0x97, 0x85]), "€\u{201C}\u{201D}—…");
         assert_eq!(decode(&[0xFF, 0xFE, b'h', 0, b'i', 0]), "hi");
         assert_eq!(parse_cues(&write_cues(&c, 0.0, false)), c);
+        assert_eq!(strip_markup("x < 5"), "x < 5");
+        assert_eq!(strip_markup("x < 5 and y > 2"), "x < 5 and y > 2");
+        assert_eq!(strip_markup("a {unclosed"), "a {unclosed");
+        assert_eq!(strip_markup("<i>Hi</i> {\\an8}there"), "Hi there");
+    }
+
+    #[test]
+    fn input_options_and_scheme_allowlist() {
+        let mut s = film("h264", "aac", "hls");
+        assert!(input_options(&s, "/local/file.mkv").is_empty());
+        s.headers = vec![
+            ("Referer".into(), "https://example.com".into()),
+            ("X-Bad\r\nInjected".into(), "1".into()),
+            ("X-Val".into(), "ok\nInjected: 2".into()),
+            ("X-Nul".into(), "a\0b".into()),
+        ];
+        let https_opts = input_options(&s, "https://example.com/a.m3u8");
+        assert!(https_opts.windows(2).any(|w| w == ["-tls_verify", "1"]));
+        assert!(https_opts.iter().any(|x| x == "-protocol_whitelist"));
+        let hdr_idx = https_opts.iter().position(|x| x == "-headers").unwrap();
+        assert_eq!(https_opts[hdr_idx + 1], "Referer: https://example.com\r\n");
+
+        let rtsp_opts = input_options(&s, "rtsp://192.168.1.10/live");
+        assert!(rtsp_opts.iter().any(|x| x == "-protocol_whitelist"));
+        assert!(!rtsp_opts.iter().any(|x| x == "-tls_verify"));
+
+        s.path = "rtsp://192.168.1.10/live".into();
+        assert_eq!(s.place(), Ok(Place::Pieces));
+        for bad in ["file:///etc/passwd", "concat://a|b", "subfile://x"] {
+            s.path = bad.into();
+            assert!(s.place().is_err(), "scheme should be rejected: {bad}");
+        }
+    }
+
+    #[test]
+    fn plan_without_mpv_and_dlna_mp4_mime() {
+        // Without mpv (Windows/Android), picture subtitles fall back to FFmpeg when available.
+        let mut f = film("h264", "aac", "mkv");
+        f.sub = Some(SubTrack {
+            codec: "hdmv_pgs_subtitle".into(),
+            ..Default::default()
+        });
+        let p = plan_with_mpv(&f, &CC, Quality::Auto, false, 0, true, false).unwrap();
+        assert!(!p.mpv && !p.burn);
+        assert!(plan_with_mpv(&f, &CC, Quality::Auto, false, 0, false, false).is_err());
+
+        let mut site = film("h264", "aac", "mov,mp4");
+        site.path = "https://site.example/v".into();
+        site.stream = "edl://!new_stream".into();
+        assert!(plan_with_mpv(&site, &CC, Quality::Auto, false, 0, true, false).is_err());
+
+        // DLNA sink that accepts neither TS nor MP4 must fall back to video/mp4 for Container::Mp4.
+        let sink = vec!["video/x-matroska".to_owned()];
+        let tv = Target {
+            kind: Kind::Dlna,
+            video: true,
+            sink: &sink,
+        };
+        let p = auto(&film("h264", "truehd", "mkv"), &tv, 0);
+        assert_eq!((p.container, p.mime.as_str()), (Container::Mp4, "video/mp4"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_executable_requires_exec_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("smp-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fake-bin");
+        std::fs::write(&file, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable(&file));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable(&file));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // With real files: needs the FFmpeg programs and libmpv.

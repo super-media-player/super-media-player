@@ -9,7 +9,7 @@
 //! [`App::cast_tick`] keeps the two in step four times a second.
 
 use std::fs::File;
-use std::os::fd::BorrowedFd;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use casting::convert::{self, OpenFile, Plan, Quality, Source, Target, VideoOut};
@@ -99,11 +99,8 @@ pub(super) struct Cast {
 
 /// A second way to the open file, for the server. (mpv closes its own; reading
 /// one does not move the other, server.rs reads at places.)
-pub(super) fn second_handle(url: &str) -> Option<Arc<File>> {
-    let fd = url.strip_prefix("fdclose://")?.parse().ok()?;
-    // SAFETY: Java handed over this open file, and mpv doesn't have it yet.
-    let file = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned();
-    let file = File::from(file.ok()?);
+pub(super) fn second_handle(fd: Option<&OwnedFd>) -> Option<Arc<File>> {
+    let file = File::from(fd?.try_clone().ok()?);
     // Some apps send it bit by bit instead.
     file.metadata().ok()?.is_file().then(|| Arc::new(file))
 }
@@ -168,7 +165,16 @@ impl App {
         }
         let chosen = self.cast.device.borrow().clone();
         self.cast.found.replace(chosen.into_iter().collect());
-        std::thread::spawn(|| {
+        let android = self.android.clone();
+        std::thread::spawn(move || {
+            struct MulticastGuard(AndroidApp);
+            impl Drop for MulticastGuard {
+                fn drop(&mut self) {
+                    platform::set_multicast(&self.0, false);
+                }
+            }
+            platform::set_multicast(&android, true);
+            let _guard = MulticastGuard(android);
             discovery::search(SEARCH, |d| {
                 let _ = slint::invoke_from_event_loop(|| with_app(|app| app.cast_add(d)));
             });

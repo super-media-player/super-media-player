@@ -74,8 +74,8 @@ pub fn search_stations(
     if !text.is_empty() {
         q += &format!("&name={}", enc(text));
     }
-    let cc = country.trim().to_uppercase();
-    if cc.len() == 2 {
+    let cc = country.trim().to_ascii_uppercase();
+    if cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_alphabetic()) {
         q += &format!("&countrycode={cc}");
     }
     let mut last = String::new();
@@ -106,11 +106,14 @@ fn stations_of(v: &Value) -> Vec<Station> {
         .map(|a| {
             a.iter()
                 .filter_map(|s| {
-                    let url = s["url_resolved"]
+                    let raw_url = s["url_resolved"]
                         .as_str()
                         .filter(|u| !u.is_empty())
-                        .or(s["url"].as_str())?
-                        .to_owned();
+                        .or(s["url"].as_str())?;
+                    if !is_safe_url(raw_url) {
+                        return None;
+                    }
+                    let url = link(raw_url)?;
                     let name = s["name"].as_str()?.trim().to_owned();
                     let mut d = Vec::new();
                     if let Some(c) = s["country"].as_str().filter(|c| !c.is_empty()) {
@@ -149,18 +152,36 @@ pub fn played_url(uuid: &str) -> String {
     format!("{}/json/url/{}", RADIO_SERVERS[0], enc(uuid))
 }
 
+const SAFE_SCHEMES: [&str; 8] = [
+    "http", "https", "rtsp", "rtmp", "rtmps", "mms", "mmsh", "srt",
+];
+
+/// Whether `s` is a network URL with an allowed streaming scheme and no
+/// whitespace or control characters (rejects `file://`, `fdclose://`,
+/// `edl://`, `lavfi://`, `memory://`, etc.).
+pub fn is_safe_url(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return false;
+    };
+    !rest.is_empty()
+        && SAFE_SCHEMES
+            .iter()
+            .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+}
+
 /// The web address in what someone typed or pasted, if it is one.
 pub fn link(text: &str) -> Option<String> {
-    const SCHEMES: [&str; 8] = [
-        "http", "https", "rtsp", "rtmp", "rtmps", "mms", "mmsh", "srt",
-    ];
     let text = text.trim();
-    if text.is_empty() || text.contains(char::is_whitespace) {
+    if text.is_empty() || text.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
     if let Some((scheme, rest)) = text.split_once("://") {
-        let scheme = scheme.to_lowercase();
-        return (SCHEMES.contains(&scheme.as_str()) && !rest.is_empty())
+        let scheme = scheme.to_ascii_lowercase();
+        return (SAFE_SCHEMES.contains(&scheme.as_str()) && !rest.is_empty())
             .then(|| format!("{scheme}://{rest}"));
     }
     // "radio.example/live", not "kiss.fm" or "AC/DC": those may be names.
@@ -238,9 +259,52 @@ mod tests {
             "AC/DC",
             "file:///etc/x",
             "fdclose://3",
+            "edl://%5%/etc/x",
+            "lavfi://testsrc",
+            "memory://foo",
+            "https://a.b/c\x00d",
+            "https://a.b/c\x1bd",
             "https://",
         ] {
             assert_eq!(link(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_station_urls_and_invalid_country_codes() {
+        let bad_json = serde_json::json!([
+            {"stationuuid":"1","name":"Evil File","url_resolved":"file:///etc/passwd"},
+            {"stationuuid":"2","name":"Evil FD","url_resolved":"fdclose://3"},
+            {"stationuuid":"3","name":"Evil EDL","url_resolved":"edl://%5%/etc/x"},
+            {"stationuuid":"4","name":"Evil Lavfi","url_resolved":"lavfi://testsrc"},
+            {"stationuuid":"5","name":"Evil Mem","url_resolved":"memory://#EXTM3U"},
+            {"stationuuid":"6","name":"Evil Ctrl","url_resolved":"https://radio.example/x\u{0000}y"},
+            {"stationuuid":"7","name":"No Scheme","url_resolved":"radio.example/stream"},
+            {"stationuuid":"8","name":"Good","url_resolved":"HTTPS://radio.example/stream"}
+        ]);
+        let list = stations_of(&bad_json);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Good");
+        assert_eq!(list[0].url, "https://radio.example/stream");
+
+        assert!(is_safe_url("https://radio.example/live"));
+        assert!(is_safe_url("RTSP://cam.example/stream"));
+        assert!(!is_safe_url("file:///etc/passwd"));
+        assert!(!is_safe_url("edl://abc"));
+        assert!(!is_safe_url("radio.example/live"));
+        assert!(!is_safe_url("https://a.b/c\n#EXT"));
+
+        for bad_cc in ["M&", "12", "U1", "USA", "é", "&="] {
+            let asked = std::cell::RefCell::new(String::new());
+            let _ = search_stations("jazz", bad_cc, |url| {
+                *asked.borrow_mut() = url.to_owned();
+                Ok(KISS.into())
+            });
+            assert!(
+                !asked.borrow().contains("countrycode="),
+                "invalid country code {bad_cc:?} should not be sent: {}",
+                asked.borrow()
+            );
         }
     }
 }

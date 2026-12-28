@@ -154,6 +154,7 @@ fn words(text: &str) -> Vec<String> {
     fold(text)
         .split(' ')
         .filter(|w| !w.is_empty())
+        .take(32)
         .map(like)
         .collect()
 }
@@ -400,9 +401,47 @@ fn track_of(r: &Row) -> rusqlite::Result<Track> {
     })
 }
 
-/// Whether `path` is inside folder `root`.
+/// Whether two paths refer to the same location (case-insensitive on Windows/macOS).
+fn path_eq(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        let mut ca = Path::new(a).components();
+        let mut cb = Path::new(b).components();
+        loop {
+            match (ca.next(), cb.next()) {
+                (Some(x), Some(y)) => {
+                    if x.as_os_str().to_string_lossy().to_lowercase()
+                        != y.as_os_str().to_string_lossy().to_lowercase()
+                    {
+                        return false;
+                    }
+                }
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    } else {
+        a == b
+    }
+}
+
+/// Whether `path` is inside folder `root` (case-insensitive on Windows/macOS).
 fn inside(path: &str, root: &str) -> bool {
-    Path::new(path).starts_with(root)
+    if cfg!(any(windows, target_os = "macos")) {
+        let mut p = Path::new(path).components();
+        for rc in Path::new(root).components() {
+            let Some(pc) = p.next() else {
+                return false;
+            };
+            if pc.as_os_str().to_string_lossy().to_lowercase()
+                != rc.as_os_str().to_string_lossy().to_lowercase()
+            {
+                return false;
+            }
+        }
+        true
+    } else {
+        Path::new(path).starts_with(root)
+    }
 }
 
 impl Db {
@@ -413,7 +452,7 @@ impl Db {
     }
 
     pub fn open_at(file: &Path) -> Result<Self> {
-        let c = Connection::open(file).map_err(err)?;
+        let mut c = Connection::open(file).map_err(err)?;
         c.busy_timeout(Duration::from_secs(10)).map_err(err)?;
         // Readers go on while a scan writes.
         c.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
@@ -424,28 +463,37 @@ impl Db {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(err)?;
         if version != SCHEMA {
-            // Everything but the list of folders can be made again by a scan.
-            c.execute_batch(&format!(
-                "BEGIN IMMEDIATE;
-                 CREATE TABLE IF NOT EXISTS folders (path TEXT PRIMARY KEY);
-                 CREATE TABLE IF NOT EXISTS probes (
-                    path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, duration REAL NOT NULL, height INTEGER NOT NULL);
-                 DROP TABLE IF EXISTS media;
-                 CREATE TABLE media (
-                    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, dir TEXT NOT NULL,
-                    mtime INTEGER NOT NULL, size INTEGER NOT NULL, added INTEGER NOT NULL, video INTEGER NOT NULL,
-                    title TEXT NOT NULL, artist TEXT NOT NULL, album TEXT NOT NULL, album_artist TEXT NOT NULL,
-                    genre TEXT NOT NULL, year INTEGER NOT NULL, disc INTEGER NOT NULL, track INTEGER NOT NULL,
-                    duration REAL NOT NULL, artist_name TEXT NOT NULL, artist_key TEXT NOT NULL,
-                    album_key TEXT NOT NULL, album_fold TEXT NOT NULL, genre_key TEXT NOT NULL, search TEXT NOT NULL);
-                 CREATE INDEX media_dir ON media (dir);
-                 CREATE INDEX media_album ON media (album_key);
-                 CREATE INDEX media_artist ON media (artist_key);
-                 CREATE INDEX media_added ON media (video, added);
-                 PRAGMA user_version = {SCHEMA};
-                 COMMIT;"
-            ))
-            .map_err(err)?;
+            // Re-check user_version inside BEGIN IMMEDIATE so concurrent openers
+            // on a fresh DB never drop each other's newly created tables.
+            let tx = c
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err)?;
+            let current: i64 = tx
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .map_err(err)?;
+            if current != SCHEMA {
+                // Everything but the list of folders can be made again by a scan.
+                tx.execute_batch(&format!(
+                    "CREATE TABLE IF NOT EXISTS folders (path TEXT PRIMARY KEY);
+                     CREATE TABLE IF NOT EXISTS probes (
+                        path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, duration REAL NOT NULL, height INTEGER NOT NULL);
+                     DROP TABLE IF EXISTS media;
+                     CREATE TABLE media (
+                        id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, dir TEXT NOT NULL,
+                        mtime INTEGER NOT NULL, size INTEGER NOT NULL, added INTEGER NOT NULL, video INTEGER NOT NULL,
+                        title TEXT NOT NULL, artist TEXT NOT NULL, album TEXT NOT NULL, album_artist TEXT NOT NULL,
+                        genre TEXT NOT NULL, year INTEGER NOT NULL, disc INTEGER NOT NULL, track INTEGER NOT NULL,
+                        duration REAL NOT NULL, artist_name TEXT NOT NULL, artist_key TEXT NOT NULL,
+                        album_key TEXT NOT NULL, album_fold TEXT NOT NULL, genre_key TEXT NOT NULL, search TEXT NOT NULL);
+                     CREATE INDEX media_dir ON media (dir);
+                     CREATE INDEX media_album ON media (album_key);
+                     CREATE INDEX media_artist ON media (artist_key);
+                     CREATE INDEX media_added ON media (video, added);
+                     PRAGMA user_version = {SCHEMA};"
+                ))
+                .map_err(err)?;
+            }
+            tx.commit().map_err(err)?;
         }
         Ok(Self(c))
     }
@@ -476,10 +524,19 @@ impl Db {
 
     /// Take a folder out of the library (its files stay on the disk).
     pub fn remove_folder(&mut self, dir: &str) -> Result<()> {
-        let left: Vec<String> = self.folders()?.into_iter().filter(|f| f != dir).collect();
+        let all = self.folders()?;
+        let left: Vec<String> = all
+            .iter()
+            .filter(|f| !path_eq(f, dir))
+            .cloned()
+            .collect();
         let tx = self.0.transaction().map_err(err)?;
         tx.execute("DELETE FROM folders WHERE path = ?1", [dir])
             .map_err(err)?;
+        for f in all.iter().filter(|f| path_eq(f, dir) && f.as_str() != dir) {
+            tx.execute("DELETE FROM folders WHERE path = ?1", [f])
+                .map_err(err)?;
+        }
         let gone: Vec<(i64, String)> = {
             let mut st = tx.prepare("SELECT id, path FROM media").map_err(err)?;
             let rows = st
@@ -487,12 +544,23 @@ impl Db {
                 .map_err(err)?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?
         };
-        for (id, path) in gone {
-            if inside(&path, dir) && !left.iter().any(|f| inside(&path, f)) {
-                tx.execute("DELETE FROM media WHERE id = ?1", [id])
-                    .map_err(err)?;
+        {
+            let mut del_media = tx.prepare("DELETE FROM media WHERE id = ?1").map_err(err)?;
+            let mut del_probe = tx
+                .prepare("DELETE FROM probes WHERE path = ?1")
+                .map_err(err)?;
+            for (id, path) in gone {
+                if inside(&path, dir) && !left.iter().any(|f| inside(&path, f)) {
+                    del_media.execute([id]).map_err(err)?;
+                    del_probe.execute([&path]).map_err(err)?;
+                }
             }
         }
+        tx.execute(
+            "DELETE FROM probes WHERE NOT EXISTS (SELECT 1 FROM media WHERE media.path = probes.path)",
+            [],
+        )
+        .map_err(err)?;
         tx.commit().map_err(err)
     }
 
@@ -585,7 +653,14 @@ impl Db {
                     fold(&t.album)
                 }
             },
-            (_, Sort::Duration) => |t| format!("{:09}", 99_999_999 - t.duration as i64),
+            (_, Sort::Duration) => |t| {
+                let d = if t.duration.is_finite() {
+                    t.duration.clamp(0.0, 99_999_999.0) as i64
+                } else {
+                    0
+                };
+                format!("{:09}", 99_999_999i64.saturating_sub(d))
+            },
             _ => |t| fold(&t.title),
         };
         out.sort_by_cached_key(|t| {
@@ -605,6 +680,55 @@ impl Db {
         });
         out.truncate(limit);
         Ok(out)
+    }
+
+    /// A single album by its `album_key`.
+    pub fn album(&self, key: &str) -> Result<Option<Album>> {
+        self.0
+            .query_row(
+                "SELECT album_key, MIN(album),
+                        CASE WHEN MAX(album_artist) <> '' THEN MAX(album_artist)
+                             WHEN COUNT(DISTINCT artist_key) = 1 THEN MIN(artist_name) ELSE 'Various artists' END,
+                        MAX(year), COUNT(*), MAX(added), MIN(path)
+                 FROM media WHERE video = 0 AND album <> '' AND album_key = ?1 GROUP BY album_key",
+                [key],
+                |r| {
+                    Ok(Album {
+                        key: r.get(0)?,
+                        name: r.get(1)?,
+                        artist: r.get(2)?,
+                        year: r.get(3)?,
+                        songs: r.get(4)?,
+                        added: r.get(5)?,
+                        path: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(err)
+    }
+
+    /// A single artist by its `artist_key`.
+    pub fn artist(&self, key: &str) -> Result<Option<Group>> {
+        self.0
+            .query_row(
+                "SELECT artist_key, MIN(artist_name), COUNT(*),
+                        COUNT(DISTINCT CASE WHEN album <> '' THEN album_key END), MIN(path)
+                 FROM media WHERE video = 0 AND artist_key = ?1 AND artist_key <> '' GROUP BY artist_key",
+                [key],
+                |r| {
+                    Ok(Group {
+                        key: r.get(0)?,
+                        name: r.get(1)?,
+                        items: r.get(2)?,
+                        albums: r.get(3)?,
+                        videos: 0,
+                        path: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(err)
     }
 
     pub fn albums(&self, which: &Albums, sort: Sort) -> Result<Vec<Album>> {
@@ -875,13 +999,27 @@ impl Db {
         }
         // Gone: known, not seen, and its folder could be looked at.
         known.retain(|p, _| {
-            !seen.contains(p) && !unread.iter().any(|u| Path::new(p).starts_with(u))
+            !seen.contains(p)
+                && !unread
+                    .iter()
+                    .any(|u| u.to_str().is_some_and(|u| inside(p, u)) || Path::new(p).starts_with(u))
         });
         let tx = self.0.transaction().map_err(err)?;
-        for (id, ..) in known.values() {
-            tx.execute("DELETE FROM media WHERE id = ?1", [id])
+        {
+            let mut del_media = tx.prepare("DELETE FROM media WHERE id = ?1").map_err(err)?;
+            let mut del_probe = tx
+                .prepare("DELETE FROM probes WHERE path = ?1")
                 .map_err(err)?;
+            for (path, (id, ..)) in &known {
+                del_media.execute([id]).map_err(err)?;
+                del_probe.execute([path]).map_err(err)?;
+            }
         }
+        tx.execute(
+            "DELETE FROM probes WHERE NOT EXISTS (SELECT 1 FROM media WHERE media.path = probes.path)",
+            [],
+        )
+        .map_err(err)?;
         tx.commit().map_err(err)?;
         result.removed = known.len();
         Ok(result)
@@ -971,14 +1109,27 @@ pub fn dir_name(dir: &str, roots: &[String]) -> String {
         .filter(|r| inside(dir, r))
         .max_by_key(|r| r.len());
     let base = root.and_then(|r| Path::new(r).parent());
-    match base.and_then(|b| p.strip_prefix(b).ok()) {
-        Some(rel) => rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" / "),
-        None => dir.to_owned(),
+    if let Some(b) = base {
+        if let Ok(rel) = p.strip_prefix(b) {
+            return rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" / ");
+        }
+        if cfg!(any(windows, target_os = "macos"))
+            && b.to_str().is_some_and(|bs| inside(dir, bs))
+        {
+            let skip = b.components().count();
+            return p
+                .components()
+                .skip(skip)
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" / ");
+        }
     }
+    dir.to_owned()
 }
 
 struct Walk {

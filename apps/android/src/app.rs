@@ -7,6 +7,7 @@ mod sponsors;
 
 use std::cell::{Cell, RefCell};
 use std::fs::File;
+use std::os::fd::IntoRawFd;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -89,7 +90,15 @@ struct Stream {
 }
 
 /// The end of the name of this app's file in a release.
+#[cfg(target_arch = "x86_64")]
+const PACKAGE: &str = "-android-x86_64.apk";
+#[cfg(not(target_arch = "x86_64"))]
 const PACKAGE: &str = "-android-arm64-v8a.apk";
+
+fn is_allowed_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
 
 /// A part of the online video was refused: see in a moment which one.
 fn look_for_missing() {
@@ -376,7 +385,7 @@ pub fn play_opened() {
         let Some(mut opened) = platform::take_opened() else {
             return;
         };
-        if opened.url.is_empty() {
+        if opened.fd.is_none() && opened.url.is_empty() {
             // What plays goes on.
             if app.ui.get_loaded() && !app.current.borrow().key.is_empty() {
                 app.message("This file can't be opened", 2500);
@@ -385,12 +394,20 @@ pub fn play_opened() {
             }
             return;
         }
+        if opened.fd.is_none() && !is_allowed_url(&opened.url) {
+            log::warn!("rejected unsupported URL scheme");
+            if app.ui.get_loaded() && !app.current.borrow().key.is_empty() {
+                app.message("This link can't be opened", 2500);
+            } else {
+                app.fail("Only web links and local files can be opened.");
+            }
+            return;
+        }
         app.keep_queue(&opened);
         app.close_menu();
         let name = opened.name.clone();
         let station = opened.station.take().or_else(|| {
-            let file = opened.url.starts_with("fdclose://");
-            (!file).then(|| {
+            opened.fd.is_none().then(|| {
                 let known = app.radio.known(&opened.url);
                 let mut station = known.unwrap_or_else(|| radio::link(opened.url.clone()));
                 if !name.is_empty() {
@@ -452,14 +469,17 @@ pub fn play_opened() {
         let before = app.current.replace(Current {
             id: opened.id.or_else(|| app.videos.find(&opened.key)),
             key: std::mem::take(&mut opened.key),
-            file: cast::second_handle(&opened.url),
+            file: cast::second_handle(opened.fd.as_ref()),
             ..Default::default()
         });
         app.videos.watched(&before.key);
         app.later.set(None);
         app.show_neighbours();
         // mpv closes the file from here on.
-        let url = std::mem::take(&mut opened.url);
+        let url = match opened.fd.take() {
+            Some(fd) => format!("fdclose://{}", fd.into_raw_fd()),
+            None => std::mem::take(&mut opened.url),
+        };
         let there = app.cast_opening(start.unwrap_or(0.0));
         let _ = app.player.set_pause(there);
         let result = match start {

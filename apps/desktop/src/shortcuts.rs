@@ -68,7 +68,20 @@ const MODIFIERS: &[Key] = &[
 
 /// "Ctrl+Shift+Left", "Alt+X", "Space", "+"; None for a modifier on its own
 /// or a key we can't name.
+#[cfg(test)]
 pub fn combo(text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<String> {
+    combo_with_meta(text, ctrl, alt, shift, false)
+}
+
+/// Like [`combo`], also accounting for the Meta / Super / Command modifier so
+/// combinations such as `Cmd+M` or `Super+M` are never confused with bare `M`.
+pub fn combo_with_meta(
+    text: &str,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    meta: bool,
+) -> Option<String> {
     let mut chars = text.chars();
     let c = chars.next()?;
     if chars.next().is_some() {
@@ -102,6 +115,13 @@ pub fn combo(text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<String> {
     if shift {
         out += "Shift+";
     }
+    if meta {
+        out += if cfg!(target_os = "macos") {
+            "Cmd+"
+        } else {
+            "Meta+"
+        };
+    }
     out += &name;
     Some(out)
 }
@@ -133,15 +153,14 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
 
 fn save(list: &[(String, String)]) {
     let Some(f) = file() else { return };
-    if let Some(d) = f.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     let mut text =
         String::from("# Super Media Player shortcuts: key = action (Settings → Shortcuts)\n");
     for (k, a) in list {
         text += &format!("{k} = {a}\n");
     }
-    let _ = std::fs::write(f, text);
+    if let Err(e) = crate::process::atomic_write(&f, text.as_bytes(), false) {
+        log::warn!("could not save shortcuts to {}: {e}", f.display());
+    }
 }
 
 fn title_of(action: &str) -> String {
@@ -203,23 +222,24 @@ pub fn install(ui: &AppWindow, settings: Rc<RefCell<Settings>>) {
     show_actions(ui);
 
     let weak = ui.as_weak();
-    ui.on_key_binding(move |text, ctrl, alt, shift| {
+    ui.on_key_binding(move |text, ctrl, alt, shift, meta| {
         let Some(ui) = weak.upgrade() else {
             return false;
         };
-        let Some(k) = combo(&text, ctrl, alt, shift) else {
+        let Some(k) = combo_with_meta(&text, ctrl, alt, shift, meta) else {
             return false;
         };
-        let script = scripts::wanted(&k);
+        let script_key = k.replace("Cmd+", "Meta+");
+        let script = scripts::wanted(&script_key);
         if script == scripts::Wanted::Forced {
-            scripts::press(&k);
+            scripts::press(&script_key);
             return true;
         }
         let Some(action) =
             BINDINGS.with_borrow(|b| b.iter().find(|(kk, _)| *kk == k).map(|(_, a)| a.clone()))
         else {
             if script == scripts::Wanted::Ordinary {
-                scripts::press(&k);
+                scripts::press(&script_key);
                 return true;
             }
             return false;
@@ -229,8 +249,10 @@ pub fn install(ui: &AppWindow, settings: Rc<RefCell<Settings>>) {
         }
         true
     });
-    ui.on_shortcut_capture(|text, ctrl, alt, shift| {
-        combo(&text, ctrl, alt, shift).unwrap_or_default().into()
+    ui.on_shortcut_capture(|text, ctrl, alt, shift, meta| {
+        combo_with_meta(&text, ctrl, alt, shift, meta)
+            .unwrap_or_default()
+            .into()
     });
     let weak = ui.as_weak();
     ui.on_shortcut_add(move |keys, index| {
@@ -312,6 +334,9 @@ mod tests {
         assert_eq!(combo(&f5, false, true, false).as_deref(), Some("Alt+F5"));
         let shift: String = char::from(Key::Shift).into();
         assert_eq!(combo(&shift, false, false, true), None);
+        let meta_m = combo_with_meta("m", false, false, false, true);
+        assert_ne!(meta_m.as_deref(), Some("M"));
+        assert!(meta_m.as_deref() == Some("Meta+M") || meta_m.as_deref() == Some("Cmd+M"));
     }
 
     #[test]

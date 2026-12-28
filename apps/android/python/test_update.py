@@ -28,6 +28,7 @@ class GitHub(http.server.BaseHTTPRequestHandler):
     latest = ""
     file = b""
     sums = ""
+    redirect = None
     asked = []
 
     def do_GET(self):
@@ -39,7 +40,7 @@ class GitHub(http.server.BaseHTTPRequestHandler):
         }
         if self.path == "/latest":
             self.send_response(302)
-            self.send_header("Location", f"/tag/{self.latest}")
+            self.send_header("Location", self.redirect or f"/tag/{self.latest}")
             self.end_headers()
         elif self.path in answers:
             self.send_response(200)
@@ -68,6 +69,7 @@ class Update(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.shutdown)
+        GitHub.redirect = None
         GitHub.asked.clear()
 
     def package(self, version):
@@ -82,9 +84,10 @@ class Update(unittest.TestCase):
             digest = "0" * 64
         GitHub.sums = f"{'1' * 64}  yt-dlp.exe\n{digest}  yt-dlp\n"
 
-    def run_it(self, seconds=0):
+    def run_it(self, seconds=0, releases=None):
         environment = dict(
-            os.environ, SMP_YTDLP_RELEASES=f"http://127.0.0.1:{self.server.server_port}"
+            os.environ,
+            SMP_YTDLP_RELEASES=releases or f"http://127.0.0.1:{self.server.server_port}",
         )
         script = os.path.join(HERE, "update.py")
         command = [sys.executable, "-I", script, self.packaged, self.store, self.program]
@@ -153,6 +156,65 @@ class Update(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertNotIn("Traceback", text)
         self.assertNotIn("looked", os.listdir(self.store))
+
+    def _release_raw(self, version, data):
+        GitHub.latest = version
+        GitHub.file = data
+        digest = hashlib.sha256(data).hexdigest()
+        GitHub.sums = f"{digest}  yt-dlp\n"
+
+    def test_rejects_zip_slip_and_symlinks(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("../escaped.txt", "evil")
+            z.writestr("__main__.py", "print('2026.12.12')\n")
+            z.writestr("yt_dlp/version.py", "__version__ = '2026.12.12'\n")
+        self._release_raw("2026.12.12", buf.getvalue())
+        code, text = self.run_it()
+        self.assertEqual(code, 1, text)
+        self.assertIn("unsafe path", text)
+        self.assertFalse(os.path.exists(os.path.join(self.store, "escaped.txt")))
+        self.assertNotIn("2026.12.12", os.listdir(self.store))
+
+        # Symlink inside archive must also be rejected.
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            link = zipfile.ZipInfo("evil_link")
+            link.external_attr = (0o120777) << 16
+            z.writestr(link, "/etc/passwd")
+            z.writestr("__main__.py", "print('2026.12.13')\n")
+            z.writestr("yt_dlp/version.py", "__version__ = '2026.12.13'\n")
+        self._release_raw("2026.12.13", buf.getvalue())
+        code, text = self.run_it()
+        self.assertEqual(code, 1, text)
+        self.assertIn("symlink", text)
+        self.assertNotIn("2026.12.13", os.listdir(self.store))
+
+    def test_rejects_uncompressed_size_cap(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            with z.open("bomb.bin", "w") as f:
+                chunk = b"\x00" * (1024 * 1024)
+                for _ in range(151):
+                    f.write(chunk)
+        self._release_raw("2026.12.14", buf.getvalue())
+        code, text = self.run_it()
+        self.assertEqual(code, 1, text)
+        self.assertIn("maximum uncompressed size", text)
+        self.assertNotIn("2026.12.14", os.listdir(self.store))
+
+    def test_rejects_non_https_and_bad_redirects(self):
+        self.release("2026.12.15")
+        # Plain HTTP to non-loopback host is rejected before any network call.
+        code, text = self.run_it(releases="http://example.com/releases")
+        self.assertEqual(code, 1, text)
+        self.assertIn("https", text.lower())
+
+        # Redirect off allowed host/scheme is rejected.
+        GitHub.redirect = "http://example.com/tag/2026.12.15"
+        code, text = self.run_it()
+        self.assertEqual(code, 1, text)
+        self.assertIn("disallowed", text.lower())
 
 
 if __name__ == "__main__":

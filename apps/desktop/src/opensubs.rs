@@ -8,7 +8,9 @@
 //! `opensubtitles.conf` (mode 600).
 
 use std::io::{Read, Seek, SeekFrom};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -63,25 +65,30 @@ pub fn load() -> Account {
 
 pub fn save(a: &Account) -> std::io::Result<()> {
     let f = file().ok_or_else(|| std::io::Error::other("no config folder"))?;
-    if let Some(d) = f.parent() {
-        std::fs::create_dir_all(d)?;
-    }
     let clean = |s: &str| s.replace(['\n', '\r'], "");
-    std::fs::write(
-        &f,
-        format!(
-            "api_key = {}\nuser = {}\npassword = {}\n",
-            clean(&a.key),
-            clean(&a.user),
-            clean(&a.password)
-        ),
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600))?;
+    let data = format!(
+        "api_key = {}\nuser = {}\npassword = {}\n",
+        clean(&a.key),
+        clean(&a.user),
+        clean(&a.password)
+    );
+    crate::process::atomic_write(&f, data.as_bytes(), true)
+}
+
+/// Restrict a language code to ASCII alphanumeric + `-` (max 16 chars),
+/// falling back to `"und"` so it is always safe in filenames on every OS.
+pub fn sanitize_lang(lang: &str) -> String {
+    let clean: String = lang
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(16)
+        .collect();
+    let clean = clean.trim_matches('-');
+    if clean.is_empty() {
+        "und".to_owned()
+    } else {
+        clean.to_ascii_lowercase()
     }
-    Ok(())
 }
 
 /// The OpenSubtitles hash: the file size plus the 64-bit little-endian
@@ -225,7 +232,7 @@ fn hit(d: &Value) -> Option<Hit> {
     };
     Some(Hit {
         file_id,
-        language: a["language"].as_str().unwrap_or("?").to_owned(),
+        language: sanitize_lang(a["language"].as_str().unwrap_or("")),
         release: a["release"]
             .as_str()
             .or(a["files"][0]["file_name"].as_str())
@@ -253,9 +260,65 @@ fn login(a: &Account) -> Result<Option<String>, String> {
     Ok(v["token"].as_str().map(String::from))
 }
 
-/// Download `file_id` as `dest` (an .srt). Returns how many downloads are
-/// left today, when OpenSubtitles says.
-pub fn download(a: &Account, file_id: i64, dest: &Path) -> Result<Option<i64>, String> {
+fn validate_download_link(link: &str) -> Result<(), String> {
+    if !link.starts_with("https://") || link.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("OpenSubtitles sent an invalid download link".into());
+    }
+    let uri = ureq::http::Uri::try_from(link)
+        .map_err(|_| "OpenSubtitles sent an invalid download link".to_owned())?;
+    if !uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        return Err("OpenSubtitles sent a non-HTTPS download link".into());
+    }
+    let auth = uri
+        .authority()
+        .ok_or_else(|| "OpenSubtitles sent an invalid download link".to_owned())?;
+    if auth.as_str().contains('@') {
+        return Err("OpenSubtitles sent an invalid download link".into());
+    }
+    let host = auth.host();
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err("Refusing local subtitle download link".into());
+    }
+    let ip_str = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = ip_str.parse::<IpAddr>() {
+        let disallowed_v4 = |v4: Ipv4Addr| {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        };
+        let disallowed = match ip {
+            IpAddr::V4(v4) => disallowed_v4(v4),
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    disallowed_v4(v4)
+                } else {
+                    let seg0 = v6.segments()[0];
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6.is_multicast()
+                        || (seg0 & 0xfe00) == 0xfc00
+                        || (seg0 & 0xffc0) == 0xfe80
+                }
+            }
+        };
+        if disallowed {
+            return Err("Refusing private or local subtitle download link".into());
+        }
+    }
+    Ok(())
+}
+
+fn fetch_srt(a: &Account, file_id: i64) -> Result<(Vec<u8>, Option<i64>), String> {
     let token = login(a)?;
     let body = serde_json::json!({ "file_id": file_id, "sub_format": "srt" }).to_string();
     let mut req = agent(20)
@@ -270,40 +333,47 @@ pub fn download(a: &Account, file_id: i64, dest: &Path) -> Result<Option<i64>, S
     let link = v["link"]
         .as_str()
         .ok_or("OpenSubtitles sent no download link")?;
+    validate_download_link(link)?;
     let mut resp = agent(60)
         .get(link)
         .header("User-Agent", AGENT)
         .call()
         .map_err(|e| format!("Couldn't download the subtitles ({e})"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Couldn't download the subtitles (HTTP {})",
+            resp.status()
+        ));
+    }
     let bytes = resp
         .body_mut()
         .with_config()
         .limit(20 * 1024 * 1024)
         .read_to_vec()
         .map_err(|e| e.to_string())?;
-    std::fs::write(dest, bytes).map_err(|e| format!("Couldn't save {}: {e}", dest.display()))?;
-    Ok(v["remaining"].as_i64())
+    Ok((bytes, v["remaining"].as_i64()))
 }
 
-/// Where to save: next to the video ("Film.en.srt"), or in the cache when
-/// that folder can't be written to (a disc, a read-only share).
+fn cache_destination(name: &str) -> PathBuf {
+    let dir = settings::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("subtitles");
+    dir.join(name)
+}
+
+/// Preferred path next to the video ("Film.en.srt"), with a sanitized
+/// language code. Does not perform filesystem write probes.
 pub fn destination(video: &Path, lang: &str) -> PathBuf {
     let stem = video
         .file_stem()
         .map_or("subtitles".into(), |s| s.to_string_lossy().into_owned());
+    let lang = sanitize_lang(lang);
     let name = format!("{stem}.{lang}.srt");
-    let beside = video.with_file_name(&name);
-    let probe = video.with_file_name(".smp-write-test");
-    let writable = std::fs::write(&probe, b"").is_ok();
-    let _ = std::fs::remove_file(&probe);
-    if writable {
-        return beside;
+    if video.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+        video.with_file_name(&name)
+    } else {
+        cache_destination(&name)
     }
-    let dir = settings::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("subtitles");
-    let _ = std::fs::create_dir_all(&dir);
-    dir.join(name)
 }
 
 // ---- UI ----
@@ -319,6 +389,8 @@ use crate::{AppWindow, SubHit};
 thread_local! {
     static HITS: RefCell<Vec<Hit>> = const { RefCell::new(Vec::new()) };
 }
+
+static SEARCH_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn language_name(code: &str) -> String {
     let names = [
@@ -378,9 +450,15 @@ pub fn install(
         if !key.trim().is_empty() {
             a.key = key.trim().to_owned();
         }
-        // Empty fields keep what was saved; a new user name needs its password.
+        // Empty user and password (with no new key) clears the saved login;
+        // entering a user saves the login.
         if !user.trim().is_empty() {
             a.user = user.trim().to_owned();
+            a.password = password.to_string();
+        } else if password.is_empty() && key.trim().is_empty() {
+            a.user.clear();
+            a.password.clear();
+        } else if !password.is_empty() && !a.user.is_empty() {
             a.password = password.to_string();
         }
         ui.set_opensubs_status(
@@ -428,6 +506,7 @@ pub fn install(
         let local = (!path.contains("://") && Path::new(&path).is_file()).then(|| PathBuf::from(&path));
         ui.set_subsearch_working(true);
         ui.set_subsearch_status("Searching…".into());
+        let search_gen = SEARCH_GEN.fetch_add(1, Ordering::Relaxed) + 1;
         let weak = ui.as_weak();
         let (query, langs) = (query.to_string(), langs.to_string());
         std::thread::spawn(move || {
@@ -439,6 +518,9 @@ pub fn install(
                 result = search(&a, None, &query, &langs);
             }
             let _ = weak.upgrade_in_event_loop(move |ui| {
+                if SEARCH_GEN.load(Ordering::Relaxed) != search_gen {
+                    return;
+                }
                 ui.set_subsearch_working(false);
                 match result {
                     Ok(hits) => {
@@ -480,28 +562,51 @@ pub fn install(
     let (p, weak) = (player.clone(), ui.as_weak());
     ui.on_subsearch_download(move |i| {
         let Some(ui) = weak.upgrade() else { return };
-        let Some(h) = HITS.with_borrow(|v| v.get(i as usize).cloned()) else {
+        let Some(h) = usize::try_from(i)
+            .ok()
+            .and_then(|idx| HITS.with_borrow(|v| v.get(idx).cloned()))
+        else {
             return;
         };
         let path = p.get_string("path").unwrap_or_default();
-        let dest = if path.contains("://") || path.is_empty() {
-            let dir = crate::settings::cache_dir()
-                .unwrap_or_else(std::env::temp_dir)
-                .join("subtitles");
-            let _ = std::fs::create_dir_all(&dir);
-            dir.join(format!("{}.{}.srt", h.file_id, h.language))
-        } else {
-            destination(Path::new(&path), &h.language)
-        };
         ui.set_subsearch_working(true);
         ui.set_subsearch_status("Downloading…".into());
         let weak = ui.as_weak();
         std::thread::spawn(move || {
-            let r = download(&load(), h.file_id, &dest);
+            let lang = sanitize_lang(&h.language);
+            let r = fetch_srt(&load(), h.file_id).and_then(|(bytes, left)| {
+                let fallback_name = format!("{}.{lang}.srt", h.file_id);
+                let dest = if path.contains("://") || path.is_empty() {
+                    let target = cache_destination(&fallback_name);
+                    crate::process::atomic_write(&target, &bytes, false)
+                        .map_err(|e| format!("Couldn't save {}: {e}", target.display()))?;
+                    target
+                } else {
+                    let beside = destination(Path::new(&path), &lang);
+                    if crate::process::atomic_write(&beside, &bytes, false).is_ok() {
+                        beside
+                    } else {
+                        let stem = Path::new(&path)
+                            .file_stem()
+                            .map_or_else(|| h.file_id.to_string(), |s| s.to_string_lossy().into_owned());
+                        let safe_stem = crate::process::sanitize_filename(&stem);
+                        let name = if safe_stem.is_empty() {
+                            fallback_name
+                        } else {
+                            format!("{safe_stem}.{lang}.srt")
+                        };
+                        let target = cache_destination(&name);
+                        crate::process::atomic_write(&target, &bytes, false)
+                            .map_err(|e| format!("Couldn't save {}: {e}", target.display()))?;
+                        target
+                    }
+                };
+                Ok((dest, left))
+            });
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.set_subsearch_working(false);
                 match r {
-                    Ok(left) => {
+                    Ok((dest, left)) => {
                         ui.invoke_load_subtitle_path(dest.to_string_lossy().to_string().into());
                         ui.set_subsearch_open(false);
                         // Not made for this very file: the times may be off.
@@ -512,10 +617,10 @@ pub fn install(
                             match left {
                                 Some(n) => format!(
                                     "Subtitles loaded ({}). {n} downloads left today.",
-                                    language_name(&h.language)
+                                    language_name(&lang)
                                 ),
                                 None => {
-                                    format!("Subtitles loaded ({})", language_name(&h.language))
+                                    format!("Subtitles loaded ({})", language_name(&lang))
                                 }
                             }
                             .into(),
@@ -573,5 +678,14 @@ mod tests {
         let h = hit(&v).unwrap();
         assert_eq!((h.file_id, h.exact, h.downloads), (123, true, 42));
         assert_eq!(h.title, "Film (2020)");
+        assert_eq!(sanitize_lang("../../evil"), "evil");
+        assert_eq!(sanitize_lang("?"), "und");
+        assert_eq!(sanitize_lang("pt-BR"), "pt-br");
+        assert!(validate_download_link("https://www.opensubtitles.com/download/123").is_ok());
+        assert!(validate_download_link("http://www.opensubtitles.com/download/123").is_err());
+        assert!(validate_download_link("https://127.0.0.1/x").is_err());
+        assert!(validate_download_link("https://192.168.1.1/x").is_err());
+        assert!(validate_download_link("https://169.254.169.254/latest").is_err());
+        assert!(validate_download_link("https://localhost/x").is_err());
     }
 }

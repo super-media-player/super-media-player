@@ -65,6 +65,11 @@ fn chain(mode: &str) -> &'static [&'static str] {
 /// `src` with every final pass showing its input left of `split` (0..1
 /// across the video).
 pub fn with_split(src: &str, split: f64) -> String {
+    let split = if split.is_finite() {
+        split.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     // Blocks: a run of `//!` header lines and the code after it.
     let mut blocks: Vec<(Vec<&str>, Vec<&str>)> = Vec::new();
     let mut in_header = false;
@@ -130,6 +135,7 @@ fn shader_dir() -> Option<PathBuf> {
 fn write_chain(mode: &str, split: Option<f64>) -> Result<Vec<PathBuf>, String> {
     let dir = shader_dir().ok_or("no cache folder")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let split = split.map(|s| if s.is_finite() { s.clamp(0.0, 1.0) } else { 0.5 });
     chain(mode)
         .iter()
         .map(|name| {
@@ -139,15 +145,13 @@ fn write_chain(mode: &str, split: Option<f64>) -> Result<Vec<PathBuf>, String> {
                 .map(|(_, s)| *s)
                 .ok_or("missing shader")?;
             let (file, text) = match split {
-                Some(s) => (
-                    format!("split-{:04}-{name}", (s * 1000.0).round() as u32),
-                    with_split(src, s),
-                ),
+                Some(s) => (format!("split-{name}"), with_split(src, s)),
                 None => (name.to_string(), src.to_owned()),
             };
             let path = dir.join(file);
             if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
-                std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+                crate::process::atomic_write(&path, text.as_bytes(), false)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
             }
             Ok(path)
         })

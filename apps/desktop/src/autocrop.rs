@@ -41,6 +41,9 @@ const SETTLE: f64 = 10.0;
 const POLL: Duration = Duration::from_millis(200);
 /// Seconds between the frames looked at while playing.
 const EVERY: f64 = 0.5;
+/// Stop the live watcher once its log reaches this size, so long streams
+/// don't grow the file unboundedly.
+const MAX_LOG_BYTES: u64 = 128 * 1024;
 
 /// Where the picture is in a frame, in pixels as stored in the file: left
 /// and top edge, and the first pixel past the right and bottom edge.
@@ -188,14 +191,22 @@ fn watcher(hw: Option<&str>, log: &str) -> String {
     )
 }
 
+fn is_safe_filter_path(s: &str) -> bool {
+    !s.chars()
+        .any(|c| matches!(c, '\'' | ',' | ';' | '[' | ']' | '%' | '\n' | '\r') || c.is_control())
+}
+
+/// Format a filesystem path for FFmpeg's filtergraph option parser (allowing
+/// Windows drive letters and backslashes while rejecting filtergraph metacharacters).
+fn filtergraph_path(path: &Path) -> Option<String> {
+    let s = path.to_str()?;
+    is_safe_filter_path(s).then(|| s.replace('\\', "/").replace(':', "\\:"))
+}
+
 /// What `watcher` writes to, for this player.
 fn log_file() -> Option<PathBuf> {
     let f = crate::settings::cache_dir()?.join(format!("bars-{}.log", std::process::id()));
-    // It is named inside a filter graph.
-    let plain = |c: char| !matches!(c, '\'' | '\\' | ':' | ',' | ';' | '[' | ']' | '%');
-    f.to_str()
-        .is_some_and(|s| s.chars().all(plain))
-        .then_some(f)
+    f.to_str().is_some_and(is_safe_filter_path).then_some(f)
 }
 
 /// At the end: this player's file, and any left by one that crashed.
@@ -328,10 +339,7 @@ impl Cache {
         self.0.insert(0, (key, frame, area));
         self.0.truncate(CACHE_MAX);
         let Some(path) = Self::file() else { return };
-        let tmp = path.with_extension("tsv.tmp");
-        if let Err(e) =
-            std::fs::write(&tmp, self.text()).and_then(|()| std::fs::rename(&tmp, &path))
-        {
+        if let Err(e) = crate::process::atomic_write(&path, self.text().as_bytes(), false) {
             log::debug!("bars.tsv: {e}");
         }
     }
@@ -424,11 +432,14 @@ impl State {
             return;
         }
         self.stop_filter(p);
-        if let Some(log) = log_file() {
+        if let Some(log) = log_file()
+            && let Some(fg_path) = filtergraph_path(&log)
+        {
+            if let Some(dir) = log.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
             self.written = 0;
-            if let Err(e) =
-                p.command(&["vf", "add", &watcher(hw.as_deref(), &log.to_string_lossy())])
-            {
+            if let Err(e) = p.command(&["vf", "add", &watcher(hw.as_deref(), &fg_path)]) {
                 log::warn!("black bars: {e}");
             }
         }
@@ -623,8 +634,8 @@ impl State {
                     quiet += EVERY;
                 }
                 self.source = Source::Watching(quiet);
-                // Pictures everywhere: nothing more to learn.
-                if joined.fills(frame) {
+                // Pictures everywhere, well-settled, or log capped: nothing more to learn.
+                if joined.fills(frame) || quiet >= SETTLE * 6.0 || self.written >= MAX_LOG_BYTES {
                     self.stop_filter(p);
                     self.source = Source::Done;
                 }

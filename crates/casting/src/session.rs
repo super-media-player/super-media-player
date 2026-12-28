@@ -1,6 +1,7 @@
 //! What both kinds of device have in common: the commands they take, and
 //! what they say about themselves. Each session runs on its own thread.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -119,6 +120,7 @@ pub fn update(s: &Shared, f: impl FnOnce(&mut Status)) {
 pub struct Session {
     tx: Sender<Cmd>,
     status: Shared,
+    stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -126,25 +128,40 @@ impl Session {
     pub fn start(device: &Device) -> Self {
         let (tx, rx): (_, Receiver<Cmd>) = channel();
         let status = Shared::default();
-        let (st, d) = (status.clone(), device.clone());
-        let thread = std::thread::Builder::new()
+        let stop = Arc::new(AtomicBool::new(false));
+        let (st, d, stop_flag) = (status.clone(), device.clone(), stop.clone());
+        let thread = match std::thread::Builder::new()
             .name("cast".into())
             .spawn(move || {
                 let result = match d.kind {
                     Kind::Chromecast => super::chromecast::run(&d, &rx, &st),
-                    Kind::Dlna => super::dlna::run(&d, &rx, &st),
+                    Kind::Dlna => super::dlna::run(&d, &rx, &st, &stop_flag),
                 };
                 let why = result.err().unwrap_or_default();
                 if !why.is_empty() {
                     log::warn!("cast to {}: {why}", d.name);
                 }
                 update(&st, |s| s.phase = Phase::Closed(why));
-            })
-            .ok();
-        Self { tx, status, thread }
+            }) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                log::warn!("cast to {}: couldn't start session thread ({e})", device.name);
+                update(&status, |s| s.phase = Phase::Closed(e.to_string()));
+                None
+            }
+        };
+        Self {
+            tx,
+            status,
+            stop,
+            thread,
+        }
     }
 
     pub fn send(&self, c: Cmd) {
+        if matches!(c, Cmd::Quit) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
         let _ = self.tx.send(c);
     }
 
@@ -159,6 +176,7 @@ impl Session {
 
     /// End it and wait for the device to be told (a moment at most).
     pub fn finish(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Quit);
         if let Some(t) = self.thread.take() {
             let end = Instant::now() + std::time::Duration::from_millis(1500);
@@ -171,6 +189,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Quit);
     }
 }

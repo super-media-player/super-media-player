@@ -101,7 +101,7 @@ pub(crate) unsafe fn from_node(node: &mpv_node) -> Value {
             MPV_FORMAT_DOUBLE => Value::Double(node.u.double_),
             MPV_FORMAT_BYTE_ARRAY => {
                 let ba = node.u.ba;
-                if ba.is_null() || (*ba).data.is_null() {
+                if ba.is_null() || (*ba).data.is_null() || (*ba).size == 0 {
                     return Value::Bytes(Vec::new());
                 }
                 Value::Bytes(
@@ -115,6 +115,9 @@ pub(crate) unsafe fn from_node(node: &mpv_node) -> Value {
                 }
                 let list = &*list;
                 let n = list.num.max(0) as usize;
+                if n > 0 && list.values.is_null() {
+                    return Value::None;
+                }
                 let values = if n == 0 {
                     &[][..]
                 } else {
@@ -123,6 +126,9 @@ pub(crate) unsafe fn from_node(node: &mpv_node) -> Value {
                 if node.format == MPV_FORMAT_NODE_ARRAY {
                     Value::Array(values.iter().map(|v| from_node(v)).collect())
                 } else {
+                    if n > 0 && list.keys.is_null() {
+                        return Value::None;
+                    }
                     let keys = if n == 0 {
                         &[][..]
                     } else {
@@ -138,5 +144,57 @@ pub(crate) unsafe fn from_node(node: &mpv_node) -> Value {
             }
             _ => Value::None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_node_handles_null_list_pointers() {
+        let mut null_values = mpv_node_list {
+            num: 2,
+            values: std::ptr::null_mut(),
+            keys: std::ptr::null_mut(),
+        };
+        let arr = mpv_node {
+            u: mpv_node_u {
+                list: &raw mut null_values,
+            },
+            format: MPV_FORMAT_NODE_ARRAY,
+        };
+        assert_eq!(unsafe { from_node(&arr) }, Value::None);
+
+        let mut val = mpv_node {
+            u: mpv_node_u { int64: 7 },
+            format: MPV_FORMAT_INT64,
+        };
+        let mut null_keys = mpv_node_list {
+            num: 1,
+            values: &raw mut val,
+            keys: std::ptr::null_mut(),
+        };
+        let map = mpv_node {
+            u: mpv_node_u {
+                list: &raw mut null_keys,
+            },
+            format: MPV_FORMAT_NODE_MAP,
+        };
+        assert_eq!(unsafe { from_node(&map) }, Value::None);
+
+        // Empty list with null pointers is valid and produces an empty container.
+        let mut empty = mpv_node_list {
+            num: 0,
+            values: std::ptr::null_mut(),
+            keys: std::ptr::null_mut(),
+        };
+        let empty_arr = mpv_node {
+            u: mpv_node_u {
+                list: &raw mut empty,
+            },
+            format: MPV_FORMAT_NODE_ARRAY,
+        };
+        assert_eq!(unsafe { from_node(&empty_arr) }, Value::Array(Vec::new()));
     }
 }

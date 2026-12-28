@@ -7,7 +7,7 @@
 //! of the player now and then, and the properties that changed are announced.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use zbus::blocking;
 use zbus::interface;
@@ -69,6 +69,17 @@ struct Root {
     send: Sink,
 }
 
+const ALLOWED_SCHEMES: &[&str] = &["file", "http", "https", "dvd", "bd", "cdda"];
+
+fn is_allowed_uri(uri: &str) -> bool {
+    let Some((scheme, _)) = uri.split_once("://") else {
+        return false;
+    };
+    ALLOWED_SCHEMES
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
 #[interface(name = "org.mpris.MediaPlayer2")]
 impl Root {
     fn raise(&self) {
@@ -99,9 +110,7 @@ impl Root {
     }
     #[zbus(property)]
     fn supported_uri_schemes(&self) -> Vec<String> {
-        ["file", "http", "https", "dvd", "bd", "cdda"]
-            .map(String::from)
-            .to_vec()
+        ALLOWED_SCHEMES.iter().map(|s| (*s).to_owned()).collect()
     }
     #[zbus(property)]
     fn supported_mime_types(&self) -> Vec<String> {
@@ -200,7 +209,11 @@ impl PlayerIface {
         }
     }
     fn open_uri(&self, uri: String) {
-        (self.send)(Command::OpenUri(uri));
+        if is_allowed_uri(&uri) {
+            (self.send)(Command::OpenUri(uri));
+        } else {
+            log::warn!("MPRIS: rejected OpenUri with disallowed scheme");
+        }
     }
 
     #[zbus(signal)]
@@ -227,8 +240,8 @@ impl PlayerIface {
     }
     #[zbus(property)]
     fn set_rate(&mut self, v: f64) {
-        if v > 0.0 {
-            (self.send)(Command::Rate(v));
+        if v.is_finite() && v > 0.0 {
+            (self.send)(Command::Rate(v.clamp(0.25, 4.0)));
         }
     }
     #[zbus(property)]
@@ -249,7 +262,9 @@ impl PlayerIface {
     }
     #[zbus(property)]
     fn set_volume(&mut self, v: f64) {
-        (self.send)(Command::Volume(v.clamp(0.0, 1.5)));
+        if v.is_finite() {
+            (self.send)(Command::Volume(v.clamp(0.0, 1.5)));
+        }
     }
     #[zbus(property(emits_changed_signal = "false"))]
     fn position(&self) -> i64 {
@@ -289,11 +304,25 @@ impl PlayerIface {
     }
 }
 
+/// Latest snapshot mailbox so D-Bus signal emission never blocks the UI thread.
+struct Mailbox {
+    pending: Mutex<(Option<Snapshot>, bool)>,
+    notify: Condvar,
+}
+
 /// The running MPRIS service.
 pub struct Mpris {
-    conn: blocking::Connection,
     state: Arc<Mutex<Snapshot>>,
-    last: Snapshot,
+    mailbox: Arc<Mailbox>,
+}
+
+impl Drop for Mpris {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.mailbox.pending.lock() {
+            guard.1 = true;
+            self.mailbox.notify.notify_one();
+        }
+    }
 }
 
 impl Mpris {
@@ -319,27 +348,63 @@ impl Mpris {
             .or_else(|_| build(&format!("{NAME}.instance{}", std::process::id())))
             .map_err(|e| log::info!("MPRIS unavailable: {e}"))
             .ok()?;
+        let mailbox = Arc::new(Mailbox {
+            pending: Mutex::new((None, false)),
+            notify: Condvar::new(),
+        });
+        let worker_box = mailbox.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("mpris-dbus".into())
+            .spawn(move || emit_loop(conn, worker_box))
+        {
+            log::warn!("MPRIS worker unavailable: {e}");
+            return None;
+        }
         log::info!("MPRIS: registered on the session bus");
-        Some(Mpris {
-            conn,
-            state,
-            last: Snapshot::default(),
-        })
+        Some(Mpris { state, mailbox })
     }
 
-    /// Publish the player's state; announce what changed.
+    /// Publish the player's state; announce what changed asynchronously.
     pub fn update(&mut self, s: Snapshot) {
         if let Ok(mut st) = self.state.lock() {
             *st = s.clone();
         }
-        let old = std::mem::replace(&mut self.last, s.clone());
+        if let Ok(mut guard) = self.mailbox.pending.lock() {
+            guard.0 = Some(s);
+            self.mailbox.notify.notify_one();
+        }
+    }
+}
+
+fn emit_loop(conn: blocking::Connection, mailbox: Arc<Mailbox>) {
+    let mut last = Snapshot::default();
+    loop {
+        let s = {
+            let Ok(mut guard) = mailbox.pending.lock() else {
+                return;
+            };
+            while guard.0.is_none() && !guard.1 {
+                let Ok(next) = mailbox.notify.wait(guard) else {
+                    return;
+                };
+                guard = next;
+            }
+            if guard.1 {
+                return;
+            }
+            let Some(s) = guard.0.take() else {
+                continue;
+            };
+            s
+        };
+        let old = std::mem::replace(&mut last, s.clone());
         // A jump in position the clock doesn't explain is a seek.
         let jumped = s.track == old.track
             && !old.status.is_empty()
-            && (s.position_us - old.position_us).abs() > 3_000_000
+            && s.position_us.abs_diff(old.position_us) > 3_000_000
             && s.status != "Stopped";
-        let Ok(iface) = self.conn.object_server().interface::<_, PlayerIface>(PATH) else {
-            return;
+        let Ok(iface) = conn.object_server().interface::<_, PlayerIface>(PATH) else {
+            continue;
         };
         let emitter = iface.signal_emitter().clone();
         let p = iface.get();

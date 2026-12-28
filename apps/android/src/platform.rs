@@ -13,8 +13,9 @@ use slint::{Rgba8Pixel, SharedPixelBuffer};
 
 /// Something to play, from the file picker or another app.
 pub struct Opened {
-    /// `fdclose://…` (an open file that mpv closes when done) or a web address.
-    /// Empty when Android did not hand over the file.
+    /// An open file handed over by Android (closed on drop if not passed to mpv).
+    pub fd: Option<OwnedFd>,
+    /// A web address (`http://` or `https://`), or empty when `fd` is set or opening failed.
     pub url: String,
     pub name: String,
     /// The same for the same file each time (resume.rs).
@@ -23,18 +24,6 @@ pub struct Opened {
     pub id: Option<i64>,
     /// When it was chosen on the Online screen.
     pub station: Option<online::Station>,
-}
-
-impl Drop for Opened {
-    /// Nobody played it: the next one came too soon.
-    fn drop(&mut self) {
-        let file = self.url.strip_prefix("fdclose://");
-        if let Some(fd) = file.and_then(|fd| fd.parse().ok()) {
-            // SAFETY: Java handed over this open file; who passes it on to mpv
-            // takes the address out of here.
-            drop(unsafe { OwnedFd::from_raw_fd(fd) });
-        }
-    }
 }
 
 /// What became of the small window over other apps (picture-in-picture).
@@ -77,14 +66,14 @@ pub enum Access {
 static VIDEOS: Mutex<Option<(Access, String)>> = Mutex::new(None);
 
 pub fn take_videos() -> Option<(Access, String)> {
-    VIDEOS.lock().unwrap().take()
+    VIDEOS.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// The name and the text of a playlist file that was opened.
 static PLAYLIST: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 pub fn take_playlist() -> Option<(String, String)> {
-    PLAYLIST.lock().unwrap().take()
+    PLAYLIST.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 #[unsafe(no_mangle)]
@@ -94,14 +83,16 @@ extern "system" fn Java_io_github_super_1media_1player_MainActivity_playlist<'a>
     name: JString<'a>,
     text: JString<'a>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let playlist = (name.try_to_string(env)?, text.try_to_string(env)?);
-        *PLAYLIST.lock().unwrap() = Some(playlist);
-        // Fails while the app is still starting; it looks by itself then.
-        let _ = slint::invoke_from_event_loop(crate::app::open_playlist);
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>()
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let playlist = (name.try_to_string(env)?, text.try_to_string(env)?);
+            *PLAYLIST.lock().unwrap_or_else(|e| e.into_inner()) = Some(playlist);
+            // Fails while the app is still starting; it looks by itself then.
+            let _ = slint::invoke_from_event_loop(crate::app::open_playlist);
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>()
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -111,27 +102,31 @@ extern "system" fn Java_io_github_super_1media_1player_MainActivity_subtitles<'a
     name: JString<'a>,
     file: JByteArray<'a>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let name = name.try_to_string(env)?;
-        let file = (!file.is_null())
-            .then(|| env.convert_byte_array(&file))
-            .transpose()?;
-        let _ = slint::invoke_from_event_loop(move || crate::app::subtitles_picked(&name, file));
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>()
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let name = name.try_to_string(env)?;
+            let file = (!file.is_null())
+                .then(|| env.convert_byte_array(&file))
+                .transpose()?;
+            let _ =
+                slint::invoke_from_event_loop(move || crate::app::subtitles_picked(&name, file));
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>()
+    }));
 }
 
 /// Set by Java's threads, taken by the app's.
 static OPENED: Mutex<Option<Opened>> = Mutex::new(None);
 
 pub fn take_opened() -> Option<Opened> {
-    OPENED.lock().unwrap().take()
+    OPENED.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// The same for a station. Then call [`crate::app::play_opened`].
 pub fn set_station(station: online::Station) {
-    *OPENED.lock().unwrap() = Some(Opened {
+    *OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Opened {
+        fd: None,
         url: station.url.clone(),
         name: station.name.clone(),
         key: station.url.clone(),
@@ -144,25 +139,32 @@ pub fn set_station(station: online::Station) {
 extern "system" fn Java_io_github_super_1media_1player_MainActivity_opened<'a>(
     mut env: EnvUnowned<'a>,
     _class: JClass<'a>,
+    fd: i32,
     url: JString<'a>,
     name: JString<'a>,
     key: JString<'a>,
     id: i64,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let opened = Opened {
-            url: url.try_to_string(env)?,
-            name: name.try_to_string(env)?,
-            key: key.try_to_string(env)?,
-            id: (id >= 0).then_some(id),
-            station: None,
-        };
-        *OPENED.lock().unwrap() = Some(opened);
-        // Fails while the app is still starting; it looks by itself then.
-        let _ = slint::invoke_from_event_loop(crate::app::play_opened);
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>()
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: Java detached this descriptor exclusively for us (or passed -1).
+        // Wrap it immediately so it cannot leak even if JNI conversion fails.
+        let fd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let opened = Opened {
+                fd,
+                url: url.try_to_string(env)?,
+                name: name.try_to_string(env)?,
+                key: key.try_to_string(env)?,
+                id: (id >= 0).then_some(id),
+                station: None,
+            };
+            *OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some(opened);
+            // Fails while the app is still starting; it looks by itself then.
+            let _ = slint::invoke_from_event_loop(crate::app::play_opened);
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>()
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -171,12 +173,14 @@ extern "system" fn Java_io_github_super_1media_1player_MainActivity_floating<'a>
     _class: JClass<'a>,
     state: i32,
 ) {
-    let state = match state {
-        1 => Floating::Yes,
-        2 => Floating::Closed,
-        _ => Floating::No,
-    };
-    let _ = slint::invoke_from_event_loop(move || crate::app::floating(state));
+    let _ = std::panic::catch_unwind(|| {
+        let state = match state {
+            1 => Floating::Yes,
+            2 => Floating::Closed,
+            _ => Floating::No,
+        };
+        let _ = slint::invoke_from_event_loop(move || crate::app::floating(state));
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -186,18 +190,21 @@ extern "system" fn Java_io_github_super_1media_1player_MainActivity_videos<'a>(
     access: i32,
     list: JString<'a>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let access = match access {
-            2 => Access::All,
-            1 => Access::Chosen,
-            _ => Access::None,
-        };
-        *VIDEOS.lock().unwrap() = Some((access, list.try_to_string(env)?));
-        // As above.
-        let _ = slint::invoke_from_event_loop(crate::app::list_videos);
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>()
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let access = match access {
+                2 => Access::All,
+                1 => Access::Chosen,
+                _ => Access::None,
+            };
+            *VIDEOS.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((access, list.try_to_string(env)?));
+            // As above.
+            let _ = slint::invoke_from_event_loop(crate::app::list_videos);
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>()
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -209,16 +216,21 @@ extern "system" fn Java_io_github_super_1media_1player_MainActivity_thumbnail<'a
     height: i32,
     pixels: JByteArray<'a>,
 ) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let bytes = env.convert_byte_array(&pixels)?;
-        let (w, h) = (width.max(0) as u32, height.max(0) as u32);
-        let whole = !bytes.is_empty() && bytes.len() == w as usize * h as usize * 4;
-        let picture =
-            whole.then(|| SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&bytes, w, h));
-        let _ = slint::invoke_from_event_loop(move || crate::app::picture_arrived(id, picture));
-        Ok(())
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>()
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.with_env(|env| -> jni::errors::Result<()> {
+            let bytes = env.convert_byte_array(&pixels)?;
+            let (w, h) = (width.max(0) as u32, height.max(0) as u32);
+            let expected = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4));
+            let whole = !bytes.is_empty() && expected == Some(bytes.len());
+            let picture =
+                whole.then(|| SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&bytes, w, h));
+            let _ = slint::invoke_from_event_loop(move || crate::app::picture_arrived(id, picture));
+            Ok(())
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>()
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -228,20 +240,22 @@ extern "system" fn Java_io_github_super_1media_1player_PlaybackService_command<'
     what: i32,
     ms: i64,
 ) {
-    let seconds = ms as f64 / 1000.0;
-    let command = match what {
-        1 => Command::Play,
-        2 => Command::Pause,
-        3 => Command::Stop,
-        4 => Command::SeekTo(seconds),
-        5 => Command::Skip(seconds),
-        6 => Command::Next,
-        7 => Command::Previous,
-        // Percent.
-        8 => Command::Volume((ms as f64 / 100.0).clamp(0.0, 1.0)),
-        _ => return,
-    };
-    let _ = slint::invoke_from_event_loop(move || crate::app::command(command));
+    let _ = std::panic::catch_unwind(|| {
+        let seconds = ms as f64 / 1000.0;
+        let command = match what {
+            1 => Command::Play,
+            2 => Command::Pause,
+            3 => Command::Stop,
+            4 => Command::SeekTo(seconds),
+            5 => Command::Skip(seconds),
+            6 => Command::Next,
+            7 => Command::Previous,
+            // Percent.
+            8 => Command::Volume((ms as f64 / 100.0).clamp(0.0, 1.0)),
+            _ => return,
+        };
+        let _ = slint::invoke_from_event_loop(move || crate::app::command(command));
+    });
 }
 
 /// Call a method of the activity that returns nothing.
@@ -542,6 +556,19 @@ pub fn set_screen(app: &AndroidApp, keep_on: bool, hide_bars: bool) {
     });
 }
 
+/// Hold or release Android's Wi-Fi multicast lock for cast discovery.
+pub fn set_multicast(app: &AndroidApp, hold: bool) {
+    call(app, |env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("setMulticast"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(hold)],
+        )?;
+        Ok(())
+    });
+}
+
 /// FFmpeg reaches Android's hardware decoders through the Java VM. Call it
 /// before the first file is played.
 pub fn give_ffmpeg_the_vm(app: &AndroidApp) -> Result<(), libloading::Error> {
@@ -567,8 +594,15 @@ pub fn trusted_certificates(data: &Path) -> std::io::Result<PathBuf> {
     let old = Path::new("/system/etc/security/cacerts");
     let mut all = String::new();
     for entry in std::fs::read_dir(new).or_else(|_| std::fs::read_dir(old))? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
         // Some have a description around it.
-        let text = std::fs::read(entry?.path())?;
+        let Ok(text) = std::fs::read(&path) else {
+            continue;
+        };
         let text = String::from_utf8_lossy(&text);
         const END: &str = "-----END CERTIFICATE-----";
         if let Some(from) = text.find("-----BEGIN CERTIFICATE-----")
@@ -578,8 +612,16 @@ pub fn trusted_certificates(data: &Path) -> std::io::Result<PathBuf> {
             all.push('\n');
         }
     }
+    if all.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no trusted certificates found",
+        ));
+    }
     let file = data.join("certificates.pem");
-    std::fs::write(&file, all)?;
+    let tmp = data.join("certificates.pem.tmp");
+    std::fs::write(&tmp, all)?;
+    std::fs::rename(&tmp, &file)?;
     Ok(file)
 }
 

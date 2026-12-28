@@ -379,10 +379,16 @@ pub fn draw(
     let y0 = (f64::from(area.y0) * sy).floor() as i32;
     let width = ((f64::from(area.x1) + 1.0) * sx).ceil() as i32 - x0;
     let height = ((f64::from(area.y1) + 1.0) * sy).ceil() as i32 - y0;
-    if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
+    if width <= 0 || height <= 0 {
         return None;
     }
-    let mut bgra = vec![0u8; width as usize * height as usize * 4];
+    let (w, h) = (width as usize, height as usize);
+    let pixels = w.checked_mul(h)?;
+    if pixels > 4096 * 2160 {
+        return None;
+    }
+    let byte_len = pixels.checked_mul(4)?;
+    let mut bgra = vec![0u8; byte_len];
     let mut visible = false;
     for row in 0..height {
         // Between the four nearest pixels, so it isn't blocky when large.

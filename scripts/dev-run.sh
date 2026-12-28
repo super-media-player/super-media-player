@@ -4,7 +4,8 @@
 # in .devlibs/ when the system has none (see scripts/fetch-dev-libmpv.sh).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-dev="$root/.devlibs/root/usr/lib/x86_64-linux-gnu"
+triplet="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || gcc -dumpmachine 2>/dev/null || echo "$(uname -m)-linux-gnu")"
+dev="$root/.devlibs/root/usr/lib/$triplet"
 engine="$root/.devlibs/engine/lib"
 if [[ -e "$engine/libmpv.so.2" ]]; then
     export SMP_LIBMPV="$engine/libmpv.so.2"

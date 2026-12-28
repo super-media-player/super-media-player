@@ -292,11 +292,11 @@ impl Settings {
             };
             match k {
                 "view_mode" => choice(VIEW_MODES, &mut s.view_mode),
-                // A file name: letters, digits, - _ . and spaces only.
-                "theme" if v.chars().all(|c| c.is_alphanumeric() || "-_. ".contains(c)) => {
+                // A file name: ASCII letters, digits, - _ and spaces only (no dots or separators).
+                "theme" if is_valid_skin_id(v) => {
                     s.theme = v.to_owned();
                 }
-                "skin" if v.chars().all(|c| c.is_alphanumeric() || "-_. ".contains(c)) => {
+                "skin" if is_valid_skin_id(v) => {
                     s.skin = v.to_owned();
                 }
                 "visualizer" => choice(VISUALIZERS, &mut s.visualizer),
@@ -310,7 +310,7 @@ impl Settings {
                 "playlist_detached" => s.playlist_detached = v == "true",
                 "classic_playlist" => s.classic_playlist = v != "false",
                 "bass" | "treble" => {
-                    if let Ok(x) = v.parse::<f64>() {
+                    if let Some(x) = v.parse::<f64>().ok().filter(|x| x.is_finite()) {
                         let x = x.clamp(-12.0, 12.0);
                         if k == "bass" {
                             s.bass = x;
@@ -321,7 +321,7 @@ impl Settings {
                 }
                 "gapless" => s.gapless = v != "false",
                 "crossfade" => {
-                    if let Ok(x) = v.parse::<f64>() {
+                    if let Some(x) = v.parse::<f64>().ok().filter(|x| x.is_finite()) {
                         s.crossfade = x.clamp(0.0, 12.0);
                     }
                 }
@@ -330,7 +330,7 @@ impl Settings {
                 "eq_gains" => {
                     let g: Vec<f64> = v
                         .split(',')
-                        .filter_map(|x| x.trim().parse::<f64>().ok())
+                        .filter_map(|x| x.trim().parse::<f64>().ok().filter(|x| x.is_finite()))
                         .collect();
                     if g.len() == 10 {
                         for (dst, x) in s.eq_gains.iter_mut().zip(g) {
@@ -368,14 +368,14 @@ impl Settings {
                 "nav_enabled" => s.nav_enabled = v == "true",
                 "nav_docked" => s.nav_docked = v != "false",
                 "nav_step_ms" => {
-                    if let Ok(x) = v.parse::<f64>()
+                    if let Some(x) = v.parse::<f64>().ok().filter(|x| x.is_finite())
                         && (x == -1.0 || (x > 0.0 && x <= 3_600_000.0))
                     {
                         s.nav_step_ms = x;
                     }
                 }
                 "nav_turn" => {
-                    if let Ok(x) = v.parse::<f64>()
+                    if let Some(x) = v.parse::<f64>().ok().filter(|x| x.is_finite())
                         && NAV_TURNS.contains(&x)
                     {
                         s.nav_turn = x;
@@ -423,7 +423,7 @@ impl Settings {
                 "hardware_decoding" => s.hardware_decoding = v != "false",
                 "window_system" => choice(&["auto", "x11", "wayland"], &mut s.window_system),
                 "volume" => {
-                    if let Ok(x) = v.parse::<f64>() {
+                    if let Some(x) = v.parse::<f64>().ok().filter(|x| x.is_finite()) {
                         s.volume = x.clamp(0.0, 150.0);
                     }
                 }
@@ -434,22 +434,23 @@ impl Settings {
     }
 
     pub fn to_text(&self) -> String {
+        let s = one_line;
         format!(
             "# Super Media Player settings\n\
              view_mode = {}\nvisualizer = {}\nartist_image = {}\nartist_image_online = {}\nmusic_overlay = {}\nlyrics_online = {}\nshow_lyrics = {}\n\
              bluray_decryption = {}\nstream_quality = {}\nhardware_decoding = {}\n\
              window_system = {}\nvolume = {}\nauto_update = {}\ncheck_app_updates = {}\nplaylist_detached = {}\nclassic_playlist = {}\nbass = {}\ntreble = {}\n",
-            self.view_mode,
-            self.visualizer,
-            self.artist_image,
+            s(&self.view_mode),
+            s(&self.visualizer),
+            s(&self.artist_image),
             self.artist_image_online,
-            self.music_overlay,
+            s(&self.music_overlay),
             self.lyrics_online,
             self.show_lyrics,
-            self.bluray_decryption,
-            self.stream_quality,
+            s(&self.bluray_decryption),
+            s(&self.stream_quality),
             self.hardware_decoding,
-            self.window_system,
+            s(&self.window_system),
             self.volume.round(),
             self.auto_update,
             self.check_app_updates,
@@ -462,7 +463,7 @@ impl Settings {
              resume = {}\nremember_pace = {}\nbit_perfect = {}\nskin = {}\n",
             self.gapless,
             self.crossfade,
-            self.replaygain,
+            s(&self.replaygain),
             self.eq_enabled,
             self.eq_gains
                 .iter()
@@ -472,7 +473,7 @@ impl Settings {
             self.resume,
             self.remember_pace,
             self.bit_perfect,
-            self.skin,
+            s(&self.skin),
         ) + &format!(
             "night_mode = {}\ndialogue_boost = {}\nseek_thumbnails = {}\nskip_intro = {}\n\
              next_episode = {}\nvideo_enhance = {}\nsmooth_motion = {}\nauto_crop = {}\nwhisper_model = {}\n\
@@ -481,19 +482,19 @@ impl Settings {
             self.night_mode,
             self.dialogue_boost,
             self.seek_thumbnails,
-            self.skip_intro,
+            s(&self.skip_intro),
             self.next_episode,
-            self.video_enhance,
+            s(&self.video_enhance),
             self.smooth_motion,
             self.auto_crop,
-            self.whisper_model,
+            s(&self.whisper_model),
             self.milkdrop_seconds,
-            self.hdr_tone_map,
+            s(&self.hdr_tone_map),
             self.hdr_peak_detect,
             self.cd_online,
-            self.cast_quality,
+            s(&self.cast_quality),
             self.cast_burn_subs,
-            self.cast_address,
+            s(&self.cast_address),
         ) + &format!(
             "nav_enabled = {}\nnav_docked = {}\nnav_step_ms = {}\nnav_turn = {}\nnav_pitch = {}\n\
              nav_jog_sound = {}\nnav_step_sound = {}\n",
@@ -509,41 +510,35 @@ impl Settings {
              sub_color = {}\nsub_style = {}\npassthrough = {}\ndvd_menus = {}\n\
              mouse_wheel = {}\nmouse_double = {}\nmouse_middle = {}\nsub_languages = {}\nradio_country = {}\nsub_auto_sync = {}\n\
              sponsor_skip = {}\nsponsor_kinds = {}\ntitle_bar = {}\nscripts = {}\nscripts_off = {}\ntext_size = {}\ntheme = {}\n",
-            self.audio_device,
+            s(&self.audio_device),
             self.always_on_top,
             self.single_instance,
-            self.sub_size,
-            self.sub_pos,
-            self.sub_color,
-            self.sub_style,
-            self.passthrough,
+            s(&self.sub_size),
+            s(&self.sub_pos),
+            s(&self.sub_color),
+            s(&self.sub_style),
+            s(&self.passthrough),
             self.dvd_menus,
-            self.mouse_wheel,
-            self.mouse_double,
-            self.mouse_middle,
-            self.sub_languages,
-            self.radio_country,
+            s(&self.mouse_wheel),
+            s(&self.mouse_double),
+            s(&self.mouse_middle),
+            s(&self.sub_languages),
+            s(&self.radio_country),
             self.sub_auto_sync,
-            self.sponsor_skip,
-            self.sponsor_kinds,
-            self.title_bar,
+            s(&self.sponsor_skip),
+            s(&self.sponsor_kinds),
+            s(&self.title_bar),
             self.scripts,
-            self.scripts_off,
-            self.text_size,
-            self.theme,
+            s(&self.scripts_off),
+            s(&self.text_size),
+            s(&self.theme),
         )
     }
 
     pub fn save(&self) {
         let Some(path) = config_file() else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Write then rename, so a crash never leaves a half-written file.
-        let tmp = path.with_extension("conf.tmp");
-        if let Err(e) =
-            std::fs::write(&tmp, self.to_text()).and_then(|()| std::fs::rename(&tmp, &path))
-        {
+        let text = self.to_text();
+        if let Err(e) = crate::process::atomic_write(&path, text.as_bytes(), true) {
             log::warn!("could not save settings to {}: {e}", path.display());
         }
     }
@@ -582,14 +577,35 @@ pub const VISUALIZERS: &[&str] = &[
 ];
 pub const QUALITIES: &[&str] = &["best", "2160", "1080", "720", "480", "audio"];
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+fn is_valid_skin_id(v: &str) -> bool {
+    v.is_empty()
+        || (!v.starts_with('.')
+            && !v.ends_with('.')
+            && !v.contains("..")
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ')))
 }
 
+fn one_line(s: &str) -> String {
+    s.chars().filter(|c| !matches!(c, '\r' | '\n')).collect()
+}
+
+fn home() -> Option<PathBuf> {
+    crate::process::home_dir()
+}
+
+#[cfg(windows)]
+fn win_env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn xdg(var: &str, fallback: &str) -> Option<PathBuf> {
     std::env::var_os(var)
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| home().map(|h| h.join(fallback)))
@@ -597,39 +613,90 @@ fn xdg(var: &str, fallback: &str) -> Option<PathBuf> {
 }
 
 pub fn config_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        return std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("super-media-player"));
+    #[cfg(windows)]
+    {
+        return win_env_dir("APPDATA")
+            .or_else(|| home().map(|h| h.join("AppData").join("Roaming")))
+            .map(|p| p.join("super-media-player"));
     }
-    xdg("XDG_CONFIG_HOME", ".config")
+    #[cfg(target_os = "macos")]
+    {
+        return home().map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("super-media-player")
+        });
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        xdg("XDG_CONFIG_HOME", ".config")
+    }
 }
 
 /// Where downloaded helper programs (yt-dlp) live.
 pub fn data_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        return std::env::var_os("LOCALAPPDATA")
-            .map(|p| PathBuf::from(p).join("super-media-player"));
+    #[cfg(windows)]
+    {
+        return win_env_dir("LOCALAPPDATA")
+            .or_else(|| home().map(|h| h.join("AppData").join("Local")))
+            .map(|p| p.join("super-media-player"));
     }
-    xdg("XDG_DATA_HOME", ".local/share")
+    #[cfg(target_os = "macos")]
+    {
+        return home().map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("super-media-player")
+        });
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        xdg("XDG_DATA_HOME", ".local/share")
+    }
 }
 
 pub fn cache_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
         return data_dir().map(|d| d.join("cache"));
     }
-    xdg("XDG_CACHE_HOME", ".cache")
+    #[cfg(target_os = "macos")]
+    {
+        return home().map(|h| h.join("Library").join("Caches").join("super-media-player"));
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        xdg("XDG_CACHE_HOME", ".cache")
+    }
 }
 
-/// The user's libaacs key database, `~/.config/aacs/KEYDB.cfg`.
+/// The user's libaacs key database (`~/.config/aacs/KEYDB.cfg` on Linux,
+/// `~/Library/Preferences/aacs/KEYDB.cfg` on macOS, `%APPDATA%\aacs\KEYDB.cfg` on Windows).
 pub fn aacs_keydb() -> Option<PathBuf> {
-    if cfg!(windows) {
-        return std::env::var_os("APPDATA")
-            .map(|p| PathBuf::from(p).join("aacs").join("KEYDB.cfg"));
+    #[cfg(windows)]
+    {
+        return win_env_dir("APPDATA")
+            .or_else(|| home().map(|h| h.join("AppData").join("Roaming")))
+            .map(|p| p.join("aacs").join("KEYDB.cfg"));
     }
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| home().map(|h| h.join(".config")))
-        .map(|p| p.join("aacs").join("KEYDB.cfg"))
+    #[cfg(target_os = "macos")]
+    {
+        return home().map(|h| {
+            h.join("Library")
+                .join("Preferences")
+                .join("aacs")
+                .join("KEYDB.cfg")
+        });
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home().map(|h| h.join(".config")))
+            .map(|p| p.join("aacs").join("KEYDB.cfg"))
+    }
 }
 
 fn config_file() -> Option<PathBuf> {
@@ -695,6 +762,27 @@ mod tests {
         assert_eq!(p.view_mode, "player");
         assert_eq!(p.volume, 150.0);
         assert_eq!(p.visualizer, "waves");
+        // Non-finite floats, invalid skin/theme IDs, and line-injection attempts.
+        let bad = Settings::parse(
+            "bass = NaN\ntreble = inf\ncrossfade = -inf\nvolume = NaN\n\
+             eq_gains = 1,NaN,2,3,4,5,6,7,8,9\nskin = ../evil\ntheme = .\n",
+        );
+        assert_eq!(bad.bass, 0.0);
+        assert_eq!(bad.treble, 0.0);
+        assert_eq!(bad.crossfade, 0.0);
+        assert_eq!(bad.volume, 100.0);
+        assert_eq!(bad.eq_gains, [0.0; 10]);
+        assert_eq!(bad.skin, "");
+        assert_eq!(bad.theme, "");
+
+        let injected = Settings {
+            cast_address: "1.2.3.4\nvolume = 150\r\nview_mode = classic".into(),
+            ..Default::default()
+        };
+        let parsed = Settings::parse(&injected.to_text());
+        assert_eq!(parsed.volume, 100.0);
+        assert_eq!(parsed.view_mode, "player");
+        assert!(!injected.to_text().contains("1.2.3.4\nvolume = 150"));
     }
 
     #[test]

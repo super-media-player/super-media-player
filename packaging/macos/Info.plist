@@ -13,21 +13,166 @@
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Super Media Player searches your local network for TVs and speakers to cast media to.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_googlecast._tcp</string>
+    <string>_http._tcp</string>
+  </array>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>
       <key>CFBundleTypeName</key><string>Media file</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>LSHandlerRank</key><string>Alternate</string>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>mkv</string>
+        <string>flac</string>
+        <string>webm</string>
+        <string>avi</string>
+        <string>ogg</string>
+        <string>opus</string>
+        <string>m3u</string>
+        <string>m3u8</string>
+        <string>pls</string>
+        <string>xspf</string>
+      </array>
       <key>LSItemContentTypes</key>
       <array>
         <string>public.movie</string>
         <string>public.audio</string>
         <string>public.mpeg-4</string>
         <string>public.mp3</string>
+        <string>public.avi</string>
         <string>org.matroska.mkv</string>
         <string>org.xiph.flac</string>
+        <string>org.webmproject.webm</string>
+        <string>org.xiph.ogg</string>
+        <string>org.xiph.opus</string>
+        <string>public.m3u-playlist</string>
+        <string>com.apple.mpegurl</string>
+        <string>public.pls-playlist</string>
+        <string>org.xspf.playlist</string>
       </array>
+    </dict>
+  </array>
+  <key>UTImportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>org.matroska.mkv</string>
+      <key>UTTypeDescription</key><string>Matroska Video</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.movie</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>mkv</string>
+        </array>
+        <key>public.mime-type</key>
+        <array>
+          <string>video/x-matroska</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>org.xiph.flac</string>
+      <key>UTTypeDescription</key><string>FLAC Audio</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.audio</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>flac</string>
+        </array>
+        <key>public.mime-type</key>
+        <array>
+          <string>audio/flac</string>
+          <string>audio/x-flac</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>org.webmproject.webm</string>
+      <key>UTTypeDescription</key><string>WebM Video</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.movie</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>webm</string>
+        </array>
+        <key>public.mime-type</key>
+        <array>
+          <string>video/webm</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>org.xiph.ogg</string>
+      <key>UTTypeDescription</key><string>Ogg Audio</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.audio</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>ogg</string>
+        </array>
+        <key>public.mime-type</key>
+        <array>
+          <string>audio/ogg</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>org.xiph.opus</string>
+      <key>UTTypeDescription</key><string>Opus Audio</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.audio</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>opus</string>
+        </array>
+        <key>public.mime-type</key>
+        <array>
+          <string>audio/opus</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key><string>org.xspf.playlist</string>
+      <key>UTTypeDescription</key><string>XSPF Playlist</string>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.xml</string>
+      </array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>xspf</string>
+        </array>
+        <key>public.mime-type</key>
+        <array>
+          <string>application/xspf+xml</string>
+        </array>
+      </dict>
     </dict>
   </array>
 </dict>

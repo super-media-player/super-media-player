@@ -108,9 +108,12 @@ pub fn disc_id(toc: &[(u8, u32, bool)]) -> Option<String> {
         None => leadout.1,
     };
     let mut offsets = [0u32; 100];
-    offsets[0] = end + 150;
+    offsets[0] = end.checked_add(150)?;
     for e in &audio {
-        offsets[usize::from(e.0)] = e.1 + 150;
+        if !(1..=99).contains(&e.0) {
+            return None;
+        }
+        offsets[usize::from(e.0)] = e.1.checked_add(150)?;
     }
     let mut text = format!("{:02X}{:02X}", first.0, last.0);
     for o in offsets {
@@ -418,7 +421,7 @@ pub fn track_edl(track: &CdTrack, index: usize, album: Option<&Album>) -> String
             ("track", track.number.to_string()),
         ];
         if !a.date.is_empty() {
-            tags.push(("date", a.date.clone()));
+            tags.push(("date", clean(a.date.clone())));
         }
         edl += "!global_tags";
         for (k, v) in tags.into_iter().filter(|(_, v)| !v.is_empty()) {
@@ -433,18 +436,8 @@ pub fn track_edl(track: &CdTrack, index: usize, album: Option<&Album>) -> String
 
 /// A file or folder name: no slashes or control characters, no leading dot.
 fn file_name(s: &str) -> String {
-    let clean: String = s
-        .chars()
-        .map(|c| {
-            if c == '/' || c == '\\' || c.is_control() || ":*?\"<>|".contains(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .take(120)
-        .collect();
-    let clean = clean.trim().trim_start_matches('.').trim().to_owned();
+    let truncated: String = s.chars().take(120).collect();
+    let clean = crate::process::sanitize_filename(&truncated);
     if clean.is_empty() {
         "Unknown".into()
     } else {
@@ -454,7 +447,7 @@ fn file_name(s: &str) -> String {
 
 /// The user's Music folder (XDG), else ~/Music.
 pub fn music_dir() -> PathBuf {
-    crate::clip::user_dir("XDG_MUSIC_DIR", "Music")
+    crate::process::music_dir().unwrap_or_else(|| PathBuf::from("Music"))
 }
 
 /// Where a rip of `album` goes: Music/Artist/Album.
@@ -622,11 +615,22 @@ mod paranoia {
             let missing = || {
                 "the CD reading library (libcdio-paranoia) is missing: on Ubuntu, sudo apt install libcdio-paranoia2t64".to_owned()
             };
-            let cdda = crate::disc::open_bundled_library(&["libcdio_cdda.so.2", "libcdio_cdda.so"])
-                .ok_or_else(missing)?;
+            let cdda = crate::disc::open_bundled_library(&[
+                "libcdio_cdda.so.2",
+                "libcdio_cdda.so",
+                "libcdio_cdda.2.dylib",
+                "libcdio_cdda.dylib",
+                "libcdio_cdda-2.dll",
+                "cdio_cdda.dll",
+            ])
+            .ok_or_else(missing)?;
             let paranoia = crate::disc::open_bundled_library(&[
                 "libcdio_paranoia.so.2",
                 "libcdio_paranoia.so",
+                "libcdio_paranoia.2.dylib",
+                "libcdio_paranoia.dylib",
+                "libcdio_paranoia-2.dll",
+                "cdio_paranoia.dll",
             ])
             .ok_or_else(missing)?;
             // SAFETY: the signatures match libcdio-paranoia 10.2+2.x's headers

@@ -6,6 +6,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$root/.devlibs/debs"
 cd "$root/.devlibs/debs"
+rm -f ./*.deb
 missing=$(apt-cache depends libmpv2 | awk '/Depends/ {print $2}' | grep -v '^<' | while read -r p; do
     dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || echo "$p"
 done)

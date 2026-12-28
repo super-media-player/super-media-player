@@ -893,6 +893,16 @@ impl App {
                 self.change_settings(|s| s.update_ytdl = yes);
                 self.show_menu();
             }
+            Do::TellNew(yes) => {
+                self.change_settings(|s| s.tell_new = yes);
+                if yes {
+                    self.look_for_new();
+                } else {
+                    self.new_version.take();
+                    self.ui.set_new_version("".into());
+                }
+                self.show_menu();
+            }
             Do::Quality(lines) => {
                 self.change_settings(|s| s.quality = lines);
                 self.quality_changed();
@@ -990,16 +1000,6 @@ impl App {
                 } else {
                     self.message("It is looking already. Try again soon", 3000);
                 }
-            }
-            Do::TellNew(yes) => {
-                self.change_settings(|s| s.tell_new = yes);
-                if yes {
-                    self.look_for_new();
-                } else {
-                    self.new_version.take();
-                    self.ui.set_new_version("".into());
-                }
-                self.show_menu();
             }
             Do::GetNew => self.get_new(),
             Do::CastTo(device) => {

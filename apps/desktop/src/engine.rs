@@ -29,6 +29,17 @@ pub enum Source {
     Unknown,
 }
 
+/// Extract the 6th column (pathname) of a `/proc/self/maps` line without
+/// truncating paths that contain spaces.
+fn map_path(line: &str) -> Option<&str> {
+    let mut s = line.trim_start();
+    for _ in 0..5 {
+        let idx = s.find(char::is_whitespace)?;
+        s = s[idx..].trim_start();
+    }
+    (!s.is_empty()).then_some(s)
+}
+
 /// Where the running player loaded FFmpeg (libavcodec) from, by reading the
 /// process's memory map.
 pub fn source() -> Source {
@@ -37,7 +48,7 @@ pub fn source() -> Source {
     };
     let Some(path) = maps
         .lines()
-        .filter_map(|l| l.split_whitespace().nth(5))
+        .filter_map(map_path)
         .find(|p| p.contains("/libavcodec.so"))
         .map(PathBuf::from)
     else {
@@ -120,10 +131,13 @@ pub fn pending_upgrades() -> Option<Vec<Upgrade>> {
 /// ("libavcodec-extra60", "7:6.1.1-3ubuntu5+esm15").
 pub fn installed_package(lib: &Path) -> Option<(String, String)> {
     let out = crate::process::command("dpkg")
-        .arg("-S")
+        .args(["-S", "--"])
         .arg(lib)
         .output()
         .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let pkg = String::from_utf8_lossy(&out.stdout)
         .lines()
         .next()?
@@ -131,10 +145,16 @@ pub fn installed_package(lib: &Path) -> Option<(String, String)> {
         .next()?
         .trim()
         .to_owned();
+    if pkg.is_empty() {
+        return None;
+    }
     let ver = crate::process::command("dpkg-query")
-        .args(["-W", "-f=${Version}", &pkg])
+        .args(["-W", "-f=${Version}", "--", &pkg])
         .output()
         .ok()?;
+    if !ver.status.success() {
+        return None;
+    }
     Some((pkg, String::from_utf8_lossy(&ver.stdout).trim().to_owned()))
 }
 
@@ -143,7 +163,8 @@ pub fn installed_package(lib: &Path) -> Option<(String, String)> {
 /// installed (nothing new is added).
 pub fn update_command() -> String {
     format!(
-        "apt-get update -qq && apt-get install --only-upgrade -y \
+        "DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
+         DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y \
          $(dpkg-query -W -f='${{binary:Package}}\\n' | grep -E '{PACKAGE_PATTERN}')"
     )
 }
@@ -153,7 +174,7 @@ pub fn update_command() -> String {
 /// upgraded.
 pub fn update_system() -> Result<bool, String> {
     let before = pending_upgrades().unwrap_or_default();
-    let out = crate::process::command("pkexec")
+    let out = crate::process::command("/usr/bin/pkexec")
         .args(["sh", "-c", &update_command()])
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
@@ -241,7 +262,9 @@ mod tests {
     #[test]
     fn update_only_touches_ffmpeg_and_libmpv() {
         let c = update_command();
-        assert!(c.starts_with("apt-get update -qq && apt-get install --only-upgrade -y"));
+        assert!(c.contains("DEBIAN_FRONTEND=noninteractive"));
+        assert!(c.contains("apt-get update -qq &&"));
+        assert!(c.contains("apt-get install --only-upgrade -y"));
         assert!(c.contains("grep -E '^(libav|libsw|libpostproc|libmpv|ffmpeg)'"));
         assert_eq!(short_version("6.1.1-3ubuntu5+esm15"), "6.1.1");
     }

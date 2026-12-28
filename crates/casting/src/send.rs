@@ -228,7 +228,11 @@ pub fn links_of_site(
     audio: Option<i64>,
 ) -> Option<(String, Option<String>)> {
     let streams = streams_of(edl)?;
-    let link = |s: &Stream| s.link.clone().filter(|l| l.starts_with("http"));
+    let link = |s: &Stream| {
+        s.link
+            .clone()
+            .filter(|l| l.starts_with("http://") || l.starts_with("https://"))
+    };
     if streams.iter().any(|s| s.kind.is_empty()) {
         // Without their kinds: the picture, then the sound, or both in one.
         return match streams.as_slice() {
@@ -238,7 +242,7 @@ pub fn links_of_site(
         };
     }
     let chosen = |kind: &str, id: Option<i64>| {
-        let n = usize::try_from(id? - 1).ok()?;
+        let n = usize::try_from(id?.checked_sub(1)?).ok()?;
         streams.iter().filter(|s| s.kind == kind).nth(n)
     };
     match (chosen("video", video), chosen("audio", audio)) {
@@ -339,5 +343,8 @@ mod tests {
         assert_eq!(links_of_site("https://v.example/", Some(1), None), None);
         assert_eq!(links_of_site("edl://%99%https://x", Some(1), None), None);
         assert_eq!(links_of_site("edl:///v/a.mkv", Some(1), None), None);
+        // Non-http(s) scheme prefix and negative/min track ids must be rejected safely.
+        assert_eq!(links_of_site("edl://!new_stream;%14%httpfoo://evil", Some(1), None), None);
+        assert_eq!(links_of_site(&all, Some(i64::MIN), Some(0)), None);
     }
 }

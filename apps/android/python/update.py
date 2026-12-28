@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -30,6 +31,9 @@ RELEASES = os.environ.get(
 )
 VERSION = re.compile(r"\d{4}\.\d{1,2}\.\d{1,2}(\.\d+)?")
 MOST = 40 * 1024 * 1024
+ALLOWED_HOSTS = ("github.com", "githubusercontent.com")
+MAX_FILES = 5000
+MAX_UNCOMPRESSED = 150 * 1024 * 1024
 
 
 def number(version):
@@ -53,9 +57,38 @@ def remove(path):
         shutil.rmtree(path, ignore_errors=True)
 
 
+def _is_local_test():
+    env = os.environ.get("SMP_YTDLP_RELEASES")
+    if not env:
+        return False
+    parsed = urllib.parse.urlparse(env)
+    return parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
+
+
+def validate_url(url):
+    parsed = urllib.parse.urlparse(url)
+    if _is_local_test():
+        if parsed.scheme == "http" and parsed.hostname == "127.0.0.1":
+            return
+        raise ValueError(f"disallowed URL: {url}")
+    if parsed.scheme != "https":
+        raise ValueError(f"only https URLs are allowed: {url}")
+    host = (parsed.hostname or "").lower()
+    if not host or not any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS):
+        raise ValueError(f"disallowed host: {host}")
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def open_page(url):
+    validate_url(url)
     request = urllib.request.Request(url, headers={"User-Agent": "SuperMediaPlayer"})
-    return urllib.request.urlopen(request, timeout=20)
+    opener = urllib.request.build_opener(SafeRedirectHandler())
+    return opener.open(request, timeout=20)
 
 
 def download(url):
@@ -75,6 +108,43 @@ def latest():
     return version
 
 
+def extract_safe(archive, folder):
+    os.makedirs(folder, exist_ok=True)
+    dest = os.path.realpath(folder)
+    prefix = dest + os.sep
+    infos = archive.infolist()
+    if len(infos) > MAX_FILES:
+        raise ValueError("archive has too many files")
+    total = 0
+    for info in infos:
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == 0o120000:
+            raise ValueError(f"symlink in archive: {info.filename}")
+        if mode not in (0, 0o100000, 0o040000):
+            raise ValueError(f"unsupported entry type in archive: {info.filename}")
+        name = info.filename
+        if not name or name.startswith(("/", "\\")) or "\\" in name or os.path.isabs(name):
+            raise ValueError(f"unsafe path in archive: {name}")
+        target = os.path.realpath(os.path.join(dest, name))
+        if info.is_dir():
+            if target != dest and not target.startswith(prefix):
+                raise ValueError(f"unsafe path in archive: {name}")
+            os.makedirs(target, exist_ok=True)
+            continue
+        if not target.startswith(prefix):
+            raise ValueError(f"unsafe path in archive: {name}")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with archive.open(info, "r") as src, open(target, "wb") as dst:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UNCOMPRESSED:
+                    raise ValueError("archive exceeds maximum uncompressed size")
+                dst.write(chunk)
+
+
 def fetch(version, folder, program):
     """Download, check and try it. Leaves it in `folder`."""
     base = f"{RELEASES}/download/{version}"
@@ -84,17 +154,21 @@ def fetch(version, folder, program):
     if want != [hashlib.sha256(data).hexdigest()]:
         raise ValueError("the download is damaged: wrong checksum")
     remove(folder)
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        archive.extractall(folder)
-    # It may want a newer Python. This also prepares its files: the first run
-    # is slow.
-    environment = dict(os.environ, SMP_YTDLP=folder, SMP_YTDLP_NEW="")
-    run = subprocess.run(
-        [program, "--version"], env=environment, capture_output=True, text=True, timeout=180
-    )
-    if run.returncode != 0 or run.stdout.strip() != version:
-        problem = run.stderr.strip().splitlines()[-1:] or [f"exit code {run.returncode}"]
-        raise ValueError(f"{version} does not run: {problem[0]}")
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            extract_safe(archive, folder)
+        # It may want a newer Python. This also prepares its files: the first run
+        # is slow.
+        environment = dict(os.environ, SMP_YTDLP=folder, SMP_YTDLP_NEW="")
+        run = subprocess.run(
+            [program, "--version"], env=environment, capture_output=True, text=True, timeout=180
+        )
+        if run.returncode != 0 or run.stdout.strip() != version:
+            problem = run.stderr.strip().splitlines()[-1:] or [f"exit code {run.returncode}"]
+            raise ValueError(f"{version} does not run: {problem[0]}")
+    except BaseException:
+        remove(folder)
+        raise
 
 
 def use(version, store):
@@ -133,7 +207,8 @@ def main(packaged, store, program, seconds):
     if not due(stamp, float(seconds)):
         for name in set(os.listdir(store)) - keep:
             remove(os.path.join(store, name))
-        print("using", now)
+        if now:
+            print("using", now)
         return
 
     new = latest()
@@ -144,7 +219,8 @@ def main(packaged, store, program, seconds):
     except OSError:
         skip = ""
     if number(new) <= number(now or "0") or (new == skip and float(seconds) > 0):
-        print("using", now)
+        if now:
+            print("using", now)
     else:
         folder = os.path.join(store, new)
         try:

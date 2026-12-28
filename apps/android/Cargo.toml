@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 online.workspace = true
+log.workspace = true
 # Subtitle files in older encodings: mpv is built without iconv here.
 chardetng = "1.0.0"
 encoding_rs = "0.8.44"
@@ -23,7 +24,6 @@ encoding_rs = "0.8.44"
 [target.'cfg(target_os = "android")'.dependencies]
 player-core.workspace = true
 casting.workspace = true
-log.workspace = true
 libloading.workspace = true
 slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06"] }
 jni = "0.22.4"

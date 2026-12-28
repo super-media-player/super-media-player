@@ -83,7 +83,7 @@ impl App {
         let expected = queue.as_ref().is_some_and(|q| {
             let entry = &q.entries[q.place];
             if entry.is_link() {
-                entry.file == opened.url
+                opened.fd.is_none() && entry.file == opened.url
             } else {
                 opened.id.is_some() && self.videos.find_file(&entry.file) == opened.id
             }

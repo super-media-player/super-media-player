@@ -83,8 +83,7 @@ struct Active {
     /// The position shown.
     position: f64,
     /// Keeps the computer awake.
-    #[cfg(target_os = "linux")]
-    _awake: Option<zbus::blocking::Connection>,
+    _awake: AwakeGuard,
 }
 
 thread_local! {
@@ -210,7 +209,9 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Setting
     let (weak, p) = (ui.as_weak(), player.clone());
     ui.on_cast_connect(move |i| {
         let Some(ui) = weak.upgrade() else { return };
-        let device = DEVICES.with_borrow(|d| d.get(i.max(0) as usize).cloned());
+        let device = usize::try_from(i)
+            .ok()
+            .and_then(|idx| DEVICES.with_borrow(|d| d.get(idx).cloned()));
         if let Some(d) = device {
             start(&ui, &p, d);
         }
@@ -218,7 +219,11 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Setting
     let (weak, st) = (ui.as_weak(), settings.clone());
     ui.on_cast_add(move |text| {
         let Some(ui) = weak.upgrade() else { return };
-        let text = text.trim().to_owned();
+        let text: String = text
+            .trim()
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n'))
+            .collect();
         if text.is_empty() {
             return;
         }
@@ -282,6 +287,17 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Setting
     });
 }
 
+struct SearchGuard(slint::Weak<AppWindow>);
+
+impl Drop for SearchGuard {
+    fn drop(&mut self) {
+        let _ = self.0.upgrade_in_event_loop(|ui| {
+            SEARCHING.set(false);
+            ui.set_cast_searching(false);
+        });
+    }
+}
+
 fn search(ui: &AppWindow) {
     if SEARCHING.replace(true) {
         return;
@@ -291,15 +307,19 @@ fn search(ui: &AppWindow) {
     ui.set_cast_status(SharedString::new());
     ui.set_cast_searching(true);
     let weak = ui.as_weak();
-    std::thread::spawn(move || {
-        discovery::search(SEARCH, |d| {
-            let _ = weak.upgrade_in_event_loop(move |ui| add_device(&ui, d));
-        });
-        let _ = weak.upgrade_in_event_loop(|ui| {
-            SEARCHING.set(false);
-            ui.set_cast_searching(false);
-        });
-    });
+    if std::thread::Builder::new()
+        .name("cast-search".into())
+        .spawn(move || {
+            let _guard = SearchGuard(weak.clone());
+            discovery::search(SEARCH, |d| {
+                let _ = weak.upgrade_in_event_loop(move |ui| add_device(&ui, d));
+            });
+        })
+        .is_err()
+    {
+        SEARCHING.set(false);
+        ui.set_cast_searching(false);
+    }
 }
 
 fn add_device(ui: &AppWindow, d: Device) {
@@ -372,8 +392,7 @@ fn start(ui: &AppWindow, p: &Rc<Player>, device: Device) {
             hold: None,
             playing_at: 0.0,
             position: here,
-            #[cfg(target_os = "linux")]
-            _awake: stay_awake(),
+            _awake: AwakeGuard::start(),
         });
     });
     show_devices(ui);
@@ -473,8 +492,10 @@ fn tick(ui: &AppWindow, p: &Rc<Player>, settings: &RefCell<Settings>) {
         p.get_string("sid").unwrap_or_default(),
     );
 
-    let pos = p.get_double("playlist-pos").unwrap_or(0.0).max(0.0);
-    let entry = p.get_double(&format!("playlist/{pos}/id")).unwrap_or(pos) as i64;
+    let pos = p.get_double("playlist-pos").unwrap_or(0.0).max(0.0) as u64;
+    let entry = p
+        .get_double(&format!("playlist/{pos}/id"))
+        .unwrap_or(pos as f64) as i64;
 
     let same = with(|a| {
         a.loaded
@@ -632,7 +653,7 @@ fn follow(ui: &AppWindow, p: &Rc<Player>, settings: &RefCell<Settings>, status: 
             // A DLNA renderer doesn't say why it stopped: at the end it ended.
             let (at, dlna) =
                 with(|a| (a.position, a.device.kind == Kind::Dlna)).unwrap_or_default();
-            if dlna && duration > 0.0 && at > (duration * 0.97).min(duration - 10.0) {
+            if dlna && duration > 2.0 && at >= (duration - 10.0).max(duration * 0.95) {
                 ended(ui, p);
             } else {
                 stop(
@@ -910,7 +931,7 @@ fn hand_over(id: u64, base: f64, start: f64, paused: bool) {
 fn gather(ui: &AppWindow, p: &Player, s: &Settings, path: &str) -> Source {
     let found = send::describe(p, path, false);
     let mut site = Vec::new();
-    if path.starts_with("http") {
+    if path.starts_with("http://") || path.starts_with("https://") {
         site.push(("ytdl".to_owned(), "yes".to_owned()));
         site.push(("ytdl-format".to_owned(), s.ytdl_format()));
         if let Some(o) = p.get_string("script-opts").filter(|o| !o.is_empty()) {
@@ -943,22 +964,119 @@ fn gather(ui: &AppWindow, p: &Player, s: &Settings, path: &str) -> Source {
     }
 }
 
-/// Keep the computer from going to sleep while the device plays from it:
-/// GNOME's (and others') session manager, as long as the connection lives.
+/// Keep the computer from going to sleep while the device plays from it.
+/// On Linux, inhibits via GNOME SessionManager or org.freedesktop.ScreenSaver
+/// on a background thread so D-Bus never blocks the UI thread.
 #[cfg(target_os = "linux")]
-fn stay_awake() -> Option<zbus::blocking::Connection> {
+struct AwakeGuard {
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(target_os = "linux")]
+impl AwakeGuard {
+    fn start() -> Self {
+        let stop = std::sync::Arc::new((
+            std::sync::Mutex::new(false),
+            std::sync::Condvar::new(),
+        ));
+        let stop2 = stop.clone();
+        let _ = std::thread::Builder::new()
+            .name("cast-awake".into())
+            .spawn(move || {
+                let _conn = stay_awake_linux();
+                if _conn.is_some() {
+                    let (lock, cv) = &*stop2;
+                    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*done {
+                        done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            });
+        Self { stop }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AwakeGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.stop;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cv.notify_all();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stay_awake_linux() -> Option<zbus::blocking::Connection> {
     // No session bus address: nothing to ask (and nothing to wait for).
     std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
     let c = zbus::blocking::Connection::session().ok()?;
     const SUSPEND: u32 = 4;
-    c.call_method(
+    if c.call_method(
         Some("org.gnome.SessionManager"),
         "/org/gnome/SessionManager",
         Some("org.gnome.SessionManager"),
         "Inhibit",
         &("super-media-player", 0u32, "Casting", SUSPEND),
     )
-    .map_err(|e| log::info!("cast: the desktop can't keep the computer awake: {e}"))
-    .ok()?;
-    Some(c)
+    .is_ok()
+    {
+        return Some(c);
+    }
+    match c.call_method(
+        Some("org.freedesktop.ScreenSaver"),
+        "/ScreenSaver",
+        Some("org.freedesktop.ScreenSaver"),
+        "Inhibit",
+        &("super-media-player", "Casting"),
+    ) {
+        Ok(_) => Some(c),
+        Err(e) => {
+            log::info!("cast: the desktop can't keep the computer awake: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+struct AwakeGuard;
+
+#[cfg(windows)]
+impl AwakeGuard {
+    fn start() -> Self {
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        unsafe extern "system" {
+            fn SetThreadExecutionState(esFlags: u32) -> u32;
+        }
+        // SAFETY: standard Kernel32 API preventing idle sleep while casting.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AwakeGuard {
+    fn drop(&mut self) {
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        unsafe extern "system" {
+            fn SetThreadExecutionState(esFlags: u32) -> u32;
+        }
+        // SAFETY: clears the continuous execution state flag set in start().
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+struct AwakeGuard;
+
+#[cfg(not(any(target_os = "linux", windows)))]
+impl AwakeGuard {
+    fn start() -> Self {
+        Self
+    }
 }

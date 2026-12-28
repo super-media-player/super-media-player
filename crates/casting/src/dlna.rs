@@ -2,6 +2,7 @@
 //! their AVTransport and RenderingControl services. The renderer fetches the
 //! media from our server by itself; its state is asked for once a second.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -26,11 +27,18 @@ struct Renderer<'a> {
     d: &'a Device,
     agent: ureq::Agent,
     max_volume: f64,
+    stop: &'a AtomicBool,
 }
 
-pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String> {
+pub fn run(
+    d: &Device,
+    rx: &Receiver<Cmd>,
+    status: &Shared,
+    stop: &AtomicBool,
+) -> Result<(), String> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(8)))
+        .max_redirects(0)
         .http_status_as_error(false)
         .build()
         .new_agent();
@@ -38,6 +46,7 @@ pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String
         d,
         agent,
         max_volume: 100.0,
+        stop,
     };
     // Is it there?
     r.transport_state()
@@ -59,8 +68,19 @@ pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String
     let mut misses = 0;
     let mut last_poll: Option<Instant> = None;
     loop {
+        if stop.load(Ordering::Relaxed) {
+            if loaded.is_some() {
+                let _ = r.av("Stop", "");
+            }
+            return Ok(());
+        }
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(Cmd::Load(m)) => {
+            Ok(Cmd::Load(mut m)) => {
+                if !m.start.is_finite() {
+                    m.start = 0.0;
+                } else {
+                    m.start = m.start.max(0.0);
+                }
                 update(status, |s| {
                     s.phase = Phase::Loading;
                     s.id = m.id;
@@ -79,6 +99,9 @@ pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String
                     Ok(()) => loaded = Some(*m),
                     Err(e) => {
                         loaded = None;
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
                         update(status, |s| s.phase = Phase::Failed(e));
                     }
                 }
@@ -105,11 +128,13 @@ pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String
                     // Not playing yet: paused once it does, see below.
                     Cmd::Pause if !seen_playing => Ok(String::new()),
                     Cmd::Pause => r.patiently(Duration::from_secs(2), || r.av("Pause", "")),
+                    Cmd::Seek(t) if !t.is_finite() => Ok(String::new()),
                     Cmd::Seek(t) if !seen_playing => {
-                        start_at = Some(t);
+                        start_at = Some(t.max(0.0));
                         Ok(String::new())
                     }
                     Cmd::Seek(t) => {
+                        let t = t.max(0.0);
                         let done = r.seek(t);
                         if done.is_ok() {
                             update(status, |s| {
@@ -119,13 +144,17 @@ pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String
                         }
                         done
                     }
-                    Cmd::Volume(v) => r.rc(
-                        "SetVolume",
-                        &format!(
-                            "<Channel>Master</Channel><DesiredVolume>{:.0}</DesiredVolume>",
-                            v * r.max_volume
-                        ),
-                    ),
+                    Cmd::Volume(v) if !v.is_finite() => Ok(String::new()),
+                    Cmd::Volume(v) => {
+                        let v = v.clamp(0.0, 1.0);
+                        r.rc(
+                            "SetVolume",
+                            &format!(
+                                "<Channel>Master</Channel><DesiredVolume>{:.0}</DesiredVolume>",
+                                (v * r.max_volume).round()
+                            ),
+                        )
+                    }
                     Cmd::Mute(m) => r.rc(
                         "SetMute",
                         &format!(
@@ -136,11 +165,17 @@ pub fn run(d: &Device, rx: &Receiver<Cmd>, status: &Shared) -> Result<(), String
                     Cmd::Load(_) | Cmd::Quit => Ok(String::new()),
                 };
                 if let Err(e) = result {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
                     log::info!("{}: {e}", d.name);
                     update(status, |s| s.note = Some(format!("{}: {e}", d.name)));
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
+        }
+        if stop.load(Ordering::Relaxed) {
+            continue;
         }
         if last_poll.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
             continue;
@@ -262,7 +297,7 @@ impl Renderer<'_> {
         self.patiently(Duration::from_secs(4), || self.av("Seek", &args))
     }
 
-    /// Again while it is busy.
+    /// Again while it is busy, stopping promptly if the session ends.
     fn patiently(
         &self,
         patience: Duration,
@@ -270,12 +305,25 @@ impl Renderer<'_> {
     ) -> Result<String, String> {
         let since = Instant::now();
         loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
             let done = f();
             let wait = done.as_ref().is_err_and(|e| e == BUSY || e == LOCKED);
-            if !wait || since.elapsed() > patience {
+            if !wait || since.elapsed() > patience || self.stop.load(Ordering::Relaxed) {
                 return done;
             }
-            std::thread::sleep(AGAIN);
+            let until = Instant::now() + AGAIN;
+            while Instant::now() < until {
+                if self.stop.load(Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
+                let step = Duration::from_millis(50)
+                    .min(until.saturating_duration_since(Instant::now()));
+                if !step.is_zero() {
+                    std::thread::sleep(step);
+                }
+            }
         }
     }
 
@@ -341,17 +389,29 @@ impl Renderer<'_> {
     }
 
     fn soap(&self, url: &str, service: &str, action: &str, args: &str) -> Result<String, String> {
+        let stopping = self.stop.load(Ordering::Relaxed);
+        if stopping && action != "Stop" {
+            return Err("cancelled".into());
+        }
+        let escaped_service = xml_escape(service);
         let body = format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
              <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">\
-             <s:Body><u:{action} xmlns:u=\"{service}\">{args}</u:{action}></s:Body></s:Envelope>"
+             <s:Body><u:{action} xmlns:u=\"{escaped_service}\">{args}</u:{action}></s:Body></s:Envelope>"
         );
         // The TV may look at the link first, or ask its viewers.
-        let patience = if action == "SetAVTransportURI" { 25 } else { 8 };
+        let patience = if stopping {
+            1
+        } else if action == "SetAVTransportURI" {
+            25
+        } else {
+            8
+        };
         let mut resp = self
             .agent
             .post(url)
             .config()
+            .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(patience)))
             .build()
             .header("User-Agent", net::AGENT)
@@ -425,7 +485,10 @@ fn parse_sink(s: &str) -> Vec<String> {
 
 /// "0:02:05".
 fn clock(t: f64) -> String {
-    let t = t.max(0.0) as u64;
+    if !t.is_finite() {
+        return "0:00:00".into();
+    }
+    let t = t.clamp(0.0, 359_999.0) as u64;
     format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
 }
 
@@ -501,10 +564,46 @@ mod tests {
     #[test]
     fn clocks() {
         assert_eq!(clock(7325.9), "2:02:05");
+        assert_eq!(clock(f64::NAN), "0:00:00");
+        assert_eq!(clock(f64::INFINITY), "0:00:00");
+        assert_eq!(clock(-10.0), "0:00:00");
         assert_eq!(parse_clock("0:02:05"), Some(125.0));
         assert_eq!(parse_clock("00:00:01.500"), Some(1.5));
         assert_eq!(parse_clock("NOT_IMPLEMENTED"), None);
         assert_eq!(parse_clock(""), None);
+    }
+
+    #[test]
+    fn patiently_stops_when_cancelled() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_clone = stop.clone();
+        let d = Device {
+            kind: super::super::discovery::Kind::Dlna,
+            name: "TV".into(),
+            model: String::new(),
+            id: "1".into(),
+            addr: "192.168.1.2:80".parse().unwrap(),
+            video: true,
+            dlna: Default::default(),
+        };
+        let r = Renderer {
+            d: &d,
+            agent: ureq::Agent::new_with_defaults(),
+            max_volume: 100.0,
+            stop: &stop,
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            stop_clone.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let res = r.patiently(Duration::from_secs(10), || Err(BUSY.into()));
+        assert!(res.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "patiently did not cancel promptly: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -53,8 +53,8 @@ struct Basics {
     art_url: String,
     /// Every bookmark: file, time, name.
     bookmarks: Vec<(String, f64, String)>,
-    /// Recording the stream playing: (its path, the file written, since).
-    recording: Option<(String, PathBuf, Instant)>,
+    /// Recording the stream playing: (its path, the file written, since, existed_before).
+    recording: Option<(String, PathBuf, Instant, bool)>,
 }
 
 thread_local! {
@@ -435,11 +435,14 @@ fn toggle_recording(ui: &AppWindow, p: &Player) {
         .unwrap_or_else(|| "Recording".into());
     let ext = if ui.get_has_video() { "mkv" } else { "mka" };
     let out = recording_path(&crate::clip::videos_dir(), &title, ext);
+    let existed_before = out.exists();
     if let Err(e) = p.set_string("stream-record", &out.to_string_lossy()) {
         ui.set_toast(format!("Couldn't start recording: {e}").into());
         return;
     }
-    B.with_borrow_mut(|b| b.recording = Some((src, out.clone(), Instant::now())));
+    B.with_borrow_mut(|b| {
+        b.recording = Some((src, out.clone(), Instant::now(), existed_before));
+    });
     ui.set_recording(true);
     ui.set_recording_text("0:00".into());
     ui.set_toast(format!("Recording to {}", out.display()).into());
@@ -448,10 +451,13 @@ fn toggle_recording(ui: &AppWindow, p: &Player) {
 fn stop_recording(ui: &AppWindow, p: &Player) {
     let _ = p.set_string("stream-record", "");
     ui.set_recording(false);
-    if let Some((_, out, since)) = B.with_borrow_mut(|b| b.recording.take()) {
-        let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    if let Some((_, out, since, existed_before)) = B.with_borrow_mut(|b| b.recording.take()) {
+        let meta = std::fs::symlink_metadata(&out).ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         ui.set_toast(if size == 0 {
-            let _ = std::fs::remove_file(&out);
+            if !existed_before && meta.is_some_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(&out);
+            }
             "Recording stopped; nothing was written".into()
         } else {
             format!(
@@ -490,17 +496,10 @@ fn recording_path(dir: &Path, title: &str, ext: &str) -> PathBuf {
     path
 }
 
-/// "2026-11-24 21-05", local time (from `date`, else UTC).
+/// "2026-11-24 21-05", local time (UTC fallback if OS clock fails).
 fn local_stamp() -> String {
-    if let Ok(o) = crate::process::command("date")
-        .arg("+%Y-%m-%d %H-%M")
-        .output()
-        && o.status.success()
-    {
-        let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-        if !s.is_empty() {
-            return s;
-        }
+    if let Some(s) = crate::process::local_stamp_ymd_hm() {
+        return s;
     }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -526,6 +525,15 @@ fn local_stamp() -> String {
 // ---- sleep timer ----
 
 fn set_sleep(ui: &AppWindow, p: &Player, choice: i32) {
+    let toast = match choice {
+        0 => "Sleep timer off".to_string(),
+        1..=5 => format!(
+            "Playback will pause in {} minutes",
+            SLEEP_MINUTES[choice as usize - 1]
+        ),
+        6 => "Playback will pause at the end of this file".into(),
+        _ => return,
+    };
     B.with_borrow_mut(|b| {
         if let Some(v) = b.sleep.faded_from.take() {
             let _ = p.set_volume(v);
@@ -541,17 +549,7 @@ fn set_sleep(ui: &AppWindow, p: &Player, choice: i32) {
     // At the end of the file mpv pauses instead of moving on (see refresh).
     let _ = p.set_string("keep-open", if choice == 6 { "always" } else { "no" });
     ui.set_sleep_choice(choice);
-    ui.set_toast(
-        match choice {
-            0 => "Sleep timer off".to_string(),
-            6 => "Playback will pause at the end of this file".into(),
-            c => format!(
-                "Playback will pause in {} minutes",
-                SLEEP_MINUTES[c as usize - 1]
-            ),
-        }
-        .into(),
-    );
+    ui.set_toast(toast.into());
 }
 
 fn tick_sleep(ui: &AppWindow, p: &Player) {
@@ -631,7 +629,7 @@ fn refresh(ui: &AppWindow, p: &Player, settings: &Rc<RefCell<Settings>>, tick: u
 
     // Recording: stop when another file starts; show how long so far.
     let rec = B.with_borrow(|b| b.recording.clone());
-    if let Some((src, _, since)) = rec {
+    if let Some((src, _, since, _)) = rec {
         if p.get_string("path").as_deref() != Some(src.as_str()) || ui.get_idle() {
             stop_recording(ui, p);
         } else {
@@ -744,22 +742,22 @@ fn parse_bookmarks(text: &str) -> Vec<(String, f64, String)> {
             let t: f64 = it.next()?.parse().ok()?;
             let name = it.next()?.to_owned();
             let file = it.next()?.to_owned();
-            (!file.is_empty() && t >= 0.0).then_some((file, t, name))
+            (!file.is_empty() && t.is_finite() && t >= 0.0).then_some((file, t, name))
         })
         .collect()
 }
 
 fn save_bookmarks(list: &[(String, f64, String)]) {
     let Some(f) = bookmarks_file() else { return };
-    if let Some(d) = f.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
     let text: String = list
         .iter()
+        .filter(|(file, t, _)| t.is_finite() && *t >= 0.0 && !file.contains(['\n', '\r']))
         .map(|(file, t, name)| format!("{t:.3}\t{}\t{}\n", clean(name), clean(file)))
         .collect();
-    let _ = std::fs::write(f, text);
+    if let Err(e) = crate::process::atomic_write(&f, text.as_bytes(), true) {
+        log::warn!("could not save bookmarks to {}: {e}", f.display());
+    }
 }
 
 /// The bookmarks of `path`, by time: (time, name).
@@ -812,14 +810,26 @@ fn load_recent() -> Vec<String> {
 
 fn save_recent(list: &[String]) {
     let Some(f) = recent_file() else { return };
-    if let Some(d) = f.parent() {
-        let _ = std::fs::create_dir_all(d);
+    let lines: Vec<&str> = list
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.contains(['\n', '\r']))
+        .collect();
+    let text = if lines.is_empty() {
+        String::new()
+    } else {
+        lines.join("\n") + "\n"
+    };
+    if let Err(e) = crate::process::atomic_write(&f, text.as_bytes(), true) {
+        log::warn!("could not save recent files to {}: {e}", f.display());
     }
-    let _ = std::fs::write(f, list.join("\n") + "\n");
 }
 
 /// Put `path` first, once.
 fn remember(list: &mut Vec<String>, path: &str) {
+    if path.contains(['\n', '\r']) {
+        return;
+    }
     list.retain(|p| p != path);
     list.insert(0, path.to_owned());
     list.truncate(RECENT_MAX);
@@ -907,7 +917,11 @@ pub fn parse_time(text: &str, pos: f64, duration: f64) -> Option<f64> {
     }
     if let Some(pct) = t.strip_suffix('%') {
         let x: f64 = pct.trim().replace(',', ".").parse().ok()?;
-        return (duration > 0.0 && (0.0..=100.0).contains(&x)).then(|| duration * x / 100.0);
+        return (x.is_finite()
+            && duration.is_finite()
+            && duration > 0.0
+            && (0.0..=100.0).contains(&x))
+        .then(|| duration * x / 100.0);
     }
     let (sign, rest) = match t.chars().next()? {
         '+' => (1.0, &t[1..]),
@@ -916,7 +930,14 @@ pub fn parse_time(text: &str, pos: f64, duration: f64) -> Option<f64> {
     };
     let secs = clock_seconds(rest.trim())?;
     let abs = if sign == 0.0 { secs } else { pos + sign * secs };
-    let max = if duration > 0.0 { duration } else { f64::MAX };
+    if !abs.is_finite() {
+        return None;
+    }
+    let max = if duration.is_finite() && duration > 0.0 {
+        duration
+    } else {
+        f64::MAX
+    };
     Some(abs.clamp(0.0, max))
 }
 
@@ -929,6 +950,9 @@ fn clock_seconds(t: &str) -> Option<f64> {
                 '0'..='9' | '.' => num.push(c),
                 'h' | 'm' | 's' => {
                     let n: f64 = num.parse().ok()?;
+                    if !n.is_finite() || n < 0.0 {
+                        return None;
+                    }
                     total += n * match c {
                         'h' => 3600.0,
                         'm' => 60.0,
@@ -941,9 +965,13 @@ fn clock_seconds(t: &str) -> Option<f64> {
             }
         }
         if !num.is_empty() {
-            total += num.parse::<f64>().ok()?;
+            let n: f64 = num.parse().ok()?;
+            if !n.is_finite() || n < 0.0 {
+                return None;
+            }
+            total += n;
         }
-        return Some(total);
+        return (total.is_finite() && total >= 0.0).then_some(total);
     }
     let parts: Vec<&str> = t.split([':', ' ']).filter(|s| !s.is_empty()).collect();
     if parts.is_empty() || parts.len() > 3 {
@@ -952,12 +980,12 @@ fn clock_seconds(t: &str) -> Option<f64> {
     let mut total = 0.0;
     for p in &parts {
         let n: f64 = p.replace(',', ".").parse().ok()?;
-        if n < 0.0 {
+        if !n.is_finite() || n < 0.0 {
             return None;
         }
         total = total * 60.0 + n;
     }
-    Some(total)
+    (total.is_finite() && total >= 0.0).then_some(total)
 }
 
 fn fmt_delay(s: f64) -> String {
@@ -1015,7 +1043,7 @@ fn media_info(p: &Player) -> Vec<InfoRow> {
     };
     head(&mut rows, "FILE");
     row(&mut rows, "Title", s("media-title"));
-    row(&mut rows, "Location", Some(path));
+    row(&mut rows, "Location", Some(redact_location(&path)));
     row(&mut rows, "Format", s("file-format"));
     row(&mut rows, "Size", d("file-size").map(fmt_bytes));
     let duration = d("duration");
@@ -1211,6 +1239,75 @@ fn media_info(p: &Player) -> Vec<InfoRow> {
     rows
 }
 
+/// Strip embedded credentials (`user:pass@`) and signed/auth query parameters
+/// from URLs before showing or copying them in Media information.
+fn redact_location(path: &str) -> String {
+    let Some((scheme, rest)) = path.split_once("://") else {
+        return path.to_owned();
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(auth_end);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let (before_frag, frag) = match tail.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (tail, None),
+    };
+    let clean_tail = match before_frag.split_once('?') {
+        Some((p, query)) => {
+            let params: Vec<String> = query
+                .split('&')
+                .map(|pair| {
+                    let Some((k, _)) = pair.split_once('=') else {
+                        return pair.to_owned();
+                    };
+                    let kl = k.to_ascii_lowercase();
+                    let sensitive = matches!(
+                        kl.as_str(),
+                        "token"
+                            | "auth"
+                            | "key"
+                            | "api_key"
+                            | "apikey"
+                            | "sig"
+                            | "signature"
+                            | "password"
+                            | "passwd"
+                            | "pass"
+                            | "pwd"
+                            | "secret"
+                            | "access_token"
+                            | "jwt"
+                            | "session"
+                            | "hdnts"
+                            | "hdnea"
+                            | "hmac"
+                            | "policy"
+                            | "key-pair-id"
+                            | "x-amz-signature"
+                            | "x-amz-credential"
+                            | "x-amz-security-token"
+                            | "x-goog-signature"
+                    ) || kl.contains("token")
+                        || kl.contains("signature")
+                        || kl.contains("secret")
+                        || kl.contains("password");
+                    if sensitive {
+                        format!("{k}=<redacted>")
+                    } else {
+                        pair.to_owned()
+                    }
+                })
+                .collect();
+            format!("{p}?{}", params.join("&"))
+        }
+        None => before_frag.to_owned(),
+    };
+    match frag {
+        Some(f) => format!("{scheme}://{host}{clean_tail}#{f}"),
+        None => format!("{scheme}://{host}{clean_tail}"),
+    }
+}
+
 fn codec(t: &Value) -> Option<String> {
     let c = t.str_field("codec")?;
     Some(
@@ -1242,6 +1339,43 @@ fn fmt_rate(bps: f64) -> String {
 
 // ---- MPRIS ----
 
+/// Format a local filesystem path as a valid RFC 8089 `file://` URI,
+/// percent-encoding spaces, `#`, `?`, `%`, etc., and handling Windows drive letters.
+fn path_to_file_uri(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let encode = |input: &str, out: &mut String| {
+        for b in input.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char)
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+    };
+    let b = s.as_bytes();
+    if b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\') {
+        let mut out = String::from("file:///");
+        out.push(b[0] as char);
+        out.push(':');
+        let rest = s[2..].replace('\\', "/");
+        encode(&rest, &mut out);
+        return out;
+    }
+    if s.starts_with("//") || s.starts_with("\\\\") {
+        let mut out = String::from("file://");
+        let rest = s[2..].replace('\\', "/");
+        encode(&rest, &mut out);
+        return out;
+    }
+    let mut out = String::from("file://");
+    if !s.starts_with('/') {
+        out.push('/');
+    }
+    encode(&s, &mut out);
+    out
+}
+
 /// A cover picture next to the file, as a file:// URL.
 fn folder_cover(path: &str) -> Option<String> {
     let dir = Path::new(path).parent().filter(|_| !path.contains("://"))?;
@@ -1258,7 +1392,7 @@ fn folder_cover(path: &str) -> Option<String> {
     .iter()
     .map(|n| dir.join(n))
     .find(|p| p.is_file())
-    .map(|p| format!("file://{}", p.display()))
+    .map(|p| path_to_file_uri(&p))
 }
 
 #[cfg(target_os = "linux")]
@@ -1363,6 +1497,21 @@ mod tests {
         assert_eq!(parse_time("abc", 0.0, 100.0), None);
         assert_eq!(parse_time("", 0.0, 100.0), None);
         assert_eq!(parse_time("150%", 0.0, 100.0), None);
+        assert_eq!(parse_time("inf", 0.0, 100.0), None);
+        assert_eq!(parse_time("NaN", 0.0, 100.0), None);
+        assert_eq!(parse_time("NaN%", 0.0, 100.0), None);
+        assert_eq!(
+            redact_location("https://u:p@stream.example/live?v=1&token=secret&sig=abc#x"),
+            "https://stream.example/live?v=1&token=<redacted>&sig=<redacted>#x"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new("/home/a/My #1? 100%/cover.jpg")),
+            "file:///home/a/My%20%231%3F%20100%25/cover.jpg"
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new("C:\\Users\\a b\\cover.jpg")),
+            "file:///C:/Users/a%20b/cover.jpg"
+        );
     }
 
     #[test]

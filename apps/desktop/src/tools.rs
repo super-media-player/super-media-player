@@ -8,17 +8,22 @@
 //!
 //! Everything here blocks; call it from a worker thread.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use online::release::{self, is_newer};
 use sha2::{Digest, Sha256};
 
 use crate::settings;
 
-const YTDLP_RELEASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+const YTDLP_RELEASE_BASE: &str = "https://github.com/yt-dlp/yt-dlp/releases/download";
 /// Public FindVUK database. Note: the site serves the zip over plain HTTP only.
 pub const KEYDB_URL: &str = "http://fvonline-db.bplaced.net/fv_download.php?lang=eng";
+const MAX_KEYDB_UNCOMPRESSED: u64 = 100 << 20;
+const MAX_YTDLP_BYTES: u64 = 300 << 20;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The yt-dlp release file for this platform.
 fn ytdlp_asset() -> Option<&'static str> {
@@ -62,32 +67,29 @@ pub fn find_ytdlp() -> Option<PathBuf> {
             candidates.push(dir.join(exe_name()));
         }
     }
-    candidates.into_iter().find(|p| is_executable(p))
+    candidates.into_iter().find(|p| crate::process::is_executable(p))
 }
 
 /// QuickJS, which runs the JavaScript of YouTube's pages for yt-dlp: the one
 /// next to the program (the packages bundle it), or one on PATH.
 pub fn find_quickjs() -> Option<PathBuf> {
     let name = if cfg!(windows) { "qjs.exe" } else { "qjs" };
-    let exe = std::env::current_exe().ok();
-    let beside = exe.as_deref().and_then(Path::parent).map(|d| d.join(name));
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    beside
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf));
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(d) = &exe_dir {
+        candidates.push(d.join(name));
+        candidates.push(d.join("bin").join(name));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join(name));
+        }
+    }
+    candidates
         .into_iter()
-        .chain(std::env::split_paths(&path).map(|d| d.join(name)))
-        .find(|p| is_executable(p))
-}
-
-fn is_executable(p: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        p.is_file()
-    }
+        .find(|p| crate::process::is_executable(p))
 }
 
 fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -109,23 +111,6 @@ fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("download failed: {e}"))
 }
 
-/// Write `bytes` to `dest` through a temporary file, so a failed download
-/// never leaves a broken file behind.
-fn write_atomic(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let dir = dest.parent().ok_or("bad destination")?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let tmp = dest.with_extension("part");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
-            .map_err(|e| e.to_string())?;
-    }
-    let _ = mode;
-    std::fs::rename(&tmp, dest).map_err(|e| format!("{}: {e}", dest.display()))
-}
-
 /// Expected hash of `asset` from a release's `SHA2-256SUMS` file.
 fn expected_sha256(sums: &str, asset: &str) -> Option<String> {
     sums.lines().find_map(|l| {
@@ -139,28 +124,152 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn latest_ytdlp_tag() -> Result<String, String> {
+    let json = String::from_utf8(get(YTDLP_LATEST_API, 1 << 20)?).map_err(|_| "bad reply")?;
+    let val: serde_json::Value =
+        serde_json::from_str(&json).map_err(|_| "bad reply".to_owned())?;
+    let tag = val
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("no version in reply")?;
+    if tag.is_empty()
+        || tag.contains('/')
+        || tag.contains('\\')
+        || tag.contains("..")
+        || tag.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("invalid version tag".into());
+    }
+    Ok(tag.to_owned())
+}
+
 /// Download the latest standalone yt-dlp into the app's data folder.
 pub fn install_ytdlp() -> Result<PathBuf, String> {
-    let dest = managed_ytdlp().ok_or("no data folder (HOME is not set)")?;
-    download_ytdlp_to(&dest)?;
-    log::info!("installed yt-dlp to {}", dest.display());
+    let dest = managed_ytdlp().ok_or("no data folder")?;
+    let tag = latest_ytdlp_tag()?;
+    download_ytdlp_to(&dest, &tag)?;
+    log::info!("installed yt-dlp {tag} to {}", dest.display());
     Ok(dest)
 }
 
-/// Download the latest standalone yt-dlp to `dest`, checking its SHA-256.
-fn download_ytdlp_to(dest: &Path) -> Result<(), String> {
+/// Stream yt-dlp release `tag` to a unique temporary file while computing its
+/// SHA-256, then atomically rename into `dest` once verified.
+fn download_ytdlp_to(dest: &Path, tag: &str) -> Result<(), String> {
     let asset = ytdlp_asset().ok_or("yt-dlp has no standalone build for this system")?;
-    let sums = String::from_utf8(get(&format!("{YTDLP_RELEASE}/SHA2-256SUMS"), 1 << 20)?)
+    let base = format!("{YTDLP_RELEASE_BASE}/{tag}");
+    let sums = String::from_utf8(get(&format!("{base}/SHA2-256SUMS"), 1 << 20)?)
         .map_err(|_| "bad checksum list")?;
     let want = expected_sha256(&sums, asset).ok_or("checksum for yt-dlp not found")?;
-    let bin = get(&format!("{YTDLP_RELEASE}/{asset}"), 300 << 20)?;
-    let got = hex(&Sha256::digest(&bin));
+
+    let dir = dest.parent().ok_or("bad destination")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "yt-dlp".into());
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{name}.{pid}.{seq}.tmp"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o755);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", candidate.display())),
+        }
+    };
+
+    let stream_res = (|| -> Result<String, String> {
+        let resp = ureq::get(&format!("{base}/{asset}"))
+            .config()
+            .timeout_connect(Some(std::time::Duration::from_secs(20)))
+            .timeout_global(Some(std::time::Duration::from_secs(600)))
+            .build()
+            .header(
+                "User-Agent",
+                concat!("SuperMediaPlayer/", env!("CARGO_PKG_VERSION")),
+            )
+            .call()
+            .map_err(|e| format!("download failed: {e}"))?;
+        let mut reader = resp
+            .into_body()
+            .into_with_config()
+            .limit(MAX_YTDLP_BYTES + 1)
+            .reader();
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("download failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > MAX_YTDLP_BYTES {
+                return Err("yt-dlp download exceeds maximum size".into());
+            }
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        }
+        file.flush().map_err(|e| format!("{}: {e}", tmp.display()))?;
+        Ok(hex(&hasher.finalize()))
+    })();
+    drop(file);
+
+    let got = match stream_res {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
     if got != want {
+        let _ = std::fs::remove_file(&tmp);
         return Err(format!(
             "yt-dlp download is corrupt (checksum {got}, expected {want})"
         ));
     }
-    write_atomic(dest, &bin, 0o755)
+
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..5u32 {
+            match std::fs::rename(&tmp, dest) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(15 * u64::from(attempt + 1)));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        Err(format!(
+            "{}: {}",
+            dest.display(),
+            last_err.unwrap_or_else(|| std::io::Error::other("rename failed"))
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(&tmp, dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", dest.display()));
+        }
+        Ok(())
+    }
 }
 
 /// Update yt-dlp. Our own copy updates itself (`-U` checks the release
@@ -243,7 +352,7 @@ pub fn auto_update() -> AutoUpdate {
         }
     }
     let have_keydb = settings::aacs_keydb().is_some_and(|p| p.exists());
-    if have_keydb && check_due("keydb", KEYDB_CHECK_DAYS) {
+    if have_keydb && KEYDB_URL.starts_with("https://") && check_due("keydb", KEYDB_CHECK_DAYS) {
         match install_keydb() {
             Ok(_) => {
                 result.keydb = true;
@@ -274,16 +383,14 @@ fn auto_update_ytdlp() -> Result<Option<String>, String> {
         return Ok(None);
     }
     let current = ytdlp_version(&path).unwrap_or_default();
-    let json = String::from_utf8(get(YTDLP_LATEST_API, 1 << 20)?).map_err(|_| "bad reply")?;
-    let latest =
-        crate::artist::json_string_field(&json, "tag_name").ok_or("no version in reply")?;
+    let latest = latest_ytdlp_tag()?;
     if !is_newer(&latest, &current) {
         log::info!("yt-dlp {current} is up to date");
         return Ok(None);
     }
     // Into the app's own folder: the packaged copy may be read-only, and the
     // app's copy is found first from then on.
-    download_ytdlp_to(&managed)?;
+    download_ytdlp_to(&managed, &latest)?;
     log::info!("yt-dlp updated from {current} to {latest}");
     Ok(Some(latest))
 }
@@ -328,9 +435,12 @@ fn keydb_from_zip(zip_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut cfg = Vec::new();
     entry
         .by_ref()
-        .take(500 << 20)
+        .take(MAX_KEYDB_UNCOMPRESSED + 1)
         .read_to_end(&mut cfg)
         .map_err(|e| format!("could not unpack: {e}"))?;
+    if cfg.len() as u64 > MAX_KEYDB_UNCOMPRESSED {
+        return Err("the key database download is unexpectedly large".into());
+    }
     if !looks_like_keydb(&cfg) {
         return Err("the download doesn't look like a key database".into());
     }
@@ -339,10 +449,11 @@ fn keydb_from_zip(zip_bytes: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Download the FindVUK key database to ~/.config/aacs/KEYDB.cfg.
 pub fn install_keydb() -> Result<PathBuf, String> {
-    let dest = settings::aacs_keydb().ok_or("no config folder (HOME is not set)")?;
+    let dest = settings::aacs_keydb().ok_or("no config folder")?;
     let zip_bytes = get(KEYDB_URL, 200 << 20)?;
     let cfg = keydb_from_zip(&zip_bytes)?;
-    write_atomic(&dest, &cfg, 0o600)?;
+    crate::process::atomic_write(&dest, &cfg, true)
+        .map_err(|e| format!("{}: {e}", dest.display()))?;
     log::info!("installed Blu-ray key database to {}", dest.display());
     Ok(dest)
 }
@@ -385,8 +496,9 @@ mod tests {
         crate::tls::install();
         let dir = std::env::temp_dir().join(format!("smp-ytdlp-{}", std::process::id()));
         let dest = dir.join(exe_name());
-        download_ytdlp_to(&dest).unwrap();
-        assert!(is_executable(&dest));
+        let tag = latest_ytdlp_tag().unwrap();
+        download_ytdlp_to(&dest, &tag).unwrap();
+        assert!(crate::process::is_executable(&dest));
         let version = ytdlp_version(&dest).expect("yt-dlp runs");
         assert!(version.starts_with("20"), "{version}");
         let _ = std::fs::remove_dir_all(&dir);

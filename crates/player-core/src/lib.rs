@@ -13,8 +13,8 @@ mod stream;
 mod types;
 
 use std::ffi::{CString, c_void};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use mpv_sys::*;
@@ -30,6 +30,8 @@ pub enum Error {
     Load(String),
     #[error("mpv_create failed")]
     Create,
+    #[error("spawn mpv event thread: {0}")]
+    Thread(#[from] std::io::Error),
     #[error("{context}: {message} ({code})")]
     Mpv {
         code: i32,
@@ -97,6 +99,7 @@ pub(crate) struct Inner {
     pub(crate) api: &'static Mpv,
     pub(crate) handle: *mut mpv_handle,
     quitting: AtomicBool,
+    pub(crate) protocol_cleanups: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 // SAFETY: the mpv client API is fully thread-safe for a single handle.
@@ -106,6 +109,15 @@ unsafe impl Sync for Inner {}
 impl Drop for Inner {
     fn drop(&mut self) {
         unsafe { (self.api.mpv_terminate_destroy)(self.handle) };
+        // Drop registered stream protocol callbacks only after mpv has
+        // terminated and can no longer invoke them.
+        let cleanups = self
+            .protocol_cleanups
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        for cleanup in cleanups.drain(..) {
+            cleanup();
+        }
     }
 }
 
@@ -198,6 +210,7 @@ impl Player {
             api,
             handle,
             quitting: AtomicBool::new(false),
+            protocol_cleanups: Mutex::new(Vec::new()),
         });
 
         for (k, v) in &config.options {
@@ -232,7 +245,7 @@ impl Player {
         let event_thread = std::thread::Builder::new()
             .name("mpv-events".into())
             .spawn(move || event_loop(&thread_inner, on_event))
-            .expect("spawn mpv event thread");
+            .map_err(Error::Thread)?;
 
         Ok(Self {
             inner,
@@ -303,10 +316,14 @@ impl Player {
         self.command(&["loadlist", &format!("memory://{m3u}"), flag])
     }
 
-    /// [`load`](Self::load) with options for this file only
-    /// (`("cache", "no")`). Values must not contain commas.
+    /// [`load`](Self::load) with options for this file only (`("cache", "no")`).
+    /// Option values are quoted with [`quote_option_value`] so commas, equals
+    /// signs, quotes, or whitespace in a value cannot inject extra options.
     pub fn load_with(&self, path_or_url: &str, options: &[(&str, &str)]) -> Result<()> {
-        let opts: Vec<String> = options.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let opts: Vec<String> = options
+            .iter()
+            .map(|(k, v)| format!("{k}={}", quote_option_value(v)))
+            .collect();
         let opts = opts.join(",");
         // Since client API 2.3 (mpv 0.38) an index comes before the options.
         #[allow(clippy::useless_conversion)]
@@ -532,7 +549,11 @@ fn event_loop(inner: &Inner, mut on_event: impl FnMut(PlayerEvent)) {
         if inner.quitting.load(Ordering::SeqCst) {
             return;
         }
-        let ev = unsafe { &*(inner.api.mpv_wait_event)(inner.handle, -1.0) };
+        let ev_ptr = unsafe { (inner.api.mpv_wait_event)(inner.handle, -1.0) };
+        if ev_ptr.is_null() {
+            continue;
+        }
+        let ev = unsafe { &*ev_ptr };
         let event = match ev.event_id {
             MPV_EVENT_NONE => continue,
             MPV_EVENT_SHUTDOWN => {
@@ -540,6 +561,9 @@ fn event_loop(inner: &Inner, mut on_event: impl FnMut(PlayerEvent)) {
                 return;
             }
             MPV_EVENT_START_FILE => {
+                if ev.data.is_null() {
+                    continue;
+                }
                 let data = unsafe { &*(ev.data as *const mpv_event_start_file) };
                 PlayerEvent::StartFile(data.playlist_entry_id)
             }
@@ -547,6 +571,9 @@ fn event_loop(inner: &Inner, mut on_event: impl FnMut(PlayerEvent)) {
             MPV_EVENT_SEEK => PlayerEvent::Seek,
             MPV_EVENT_PLAYBACK_RESTART => PlayerEvent::PlaybackRestart,
             MPV_EVENT_END_FILE => {
+                if ev.data.is_null() {
+                    continue;
+                }
                 let data = unsafe { &*(ev.data as *const mpv_event_end_file) };
                 let reason = match data.reason {
                     MPV_END_FILE_REASON_EOF => EndReason::Eof,
@@ -562,6 +589,9 @@ fn event_loop(inner: &Inner, mut on_event: impl FnMut(PlayerEvent)) {
                 PlayerEvent::EndFile { reason, error }
             }
             MPV_EVENT_LOG_MESSAGE => {
+                if ev.data.is_null() {
+                    continue;
+                }
                 let m = unsafe { &*(ev.data as *const mpv_event_log_message) };
                 unsafe {
                     PlayerEvent::Log {
@@ -572,14 +602,21 @@ fn event_loop(inner: &Inner, mut on_event: impl FnMut(PlayerEvent)) {
                 }
             }
             MPV_EVENT_CLIENT_MESSAGE => {
+                if ev.data.is_null() {
+                    continue;
+                }
                 let m = unsafe { &*(ev.data as *const mpv_event_client_message) };
-                let first = (m.num_args > 0).then(|| unsafe { node::cstr_to_string(*m.args) });
+                let first = (m.num_args > 0 && !m.args.is_null())
+                    .then(|| unsafe { node::cstr_to_string(*m.args) });
                 if first.as_deref() != Some(pieces::UNFINISHED) {
                     continue;
                 }
                 PlayerEvent::UnfinishedRecording
             }
             MPV_EVENT_PROPERTY_CHANGE => {
+                if ev.data.is_null() {
+                    continue;
+                }
                 let p = unsafe { &*(ev.data as *const mpv_event_property) };
                 match unsafe { property_from_event(ev.reply_userdata, p) } {
                     Some(prop) => PlayerEvent::Property(prop),
@@ -592,19 +629,48 @@ fn event_loop(inner: &Inner, mut on_event: impl FnMut(PlayerEvent)) {
     }
 }
 
+/// Quote a value for mpv's key-value list syntax (such as `loadfile`'s
+/// per-file `options` argument) using mpv's fixed-length `%<byte_len>%<val>`
+/// escaping whenever `val` contains characters with special meaning to mpv.
+pub fn quote_option_value(val: &str) -> String {
+    let needs_quoting = val.chars().any(|c| {
+        matches!(c, ',' | '=' | '%' | '"' | '\'' | '[' | ']' | '\\')
+            || c.is_whitespace()
+            || c.is_control()
+    });
+    if needs_quoting {
+        format!("%{}%{val}", val.len())
+    } else {
+        val.to_owned()
+    }
+}
+
 /// # Safety
 /// `p` must be the property payload of an `MPV_EVENT_PROPERTY_CHANGE`.
 unsafe fn property_from_event(id: u64, p: &mpv_event_property) -> Option<Property> {
-    let name = OBSERVED.get(id as usize)?.0;
-    let has = p.format != MPV_FORMAT_NONE && !p.data.is_null();
-    let f64_ = || has.then(|| unsafe { *(p.data as *const f64) });
-    let i64_ = || has.then(|| unsafe { *(p.data as *const i64) });
-    let flag = || has && unsafe { *(p.data as *const i32) } != 0;
+    let &(name, expected) = OBSERVED.get(id as usize)?;
+    if p.format != MPV_FORMAT_NONE && p.format != expected {
+        return None;
+    }
+    let f64_ = || {
+        (p.format == MPV_FORMAT_DOUBLE && !p.data.is_null())
+            .then(|| unsafe { *(p.data as *const f64) })
+    };
+    let i64_ = || {
+        (p.format == MPV_FORMAT_INT64 && !p.data.is_null())
+            .then(|| unsafe { *(p.data as *const i64) })
+    };
+    let flag = || {
+        p.format == MPV_FORMAT_FLAG
+            && !p.data.is_null()
+            && unsafe { *(p.data as *const i32) } != 0
+    };
     let string = || {
-        has.then(|| unsafe { node::cstr_to_string(*(p.data as *const *const std::ffi::c_char)) })
+        (p.format == MPV_FORMAT_STRING && !p.data.is_null())
+            .then(|| unsafe { node::cstr_to_string(*(p.data as *const *const std::ffi::c_char)) })
     };
     let value = || {
-        if has {
+        if p.format == MPV_FORMAT_NODE && !p.data.is_null() {
             unsafe { node::from_node(&*(p.data as *const mpv_node)) }
         } else {
             Value::None
@@ -658,4 +724,68 @@ unsafe fn property_from_event(id: u64, p: &mpv_event_property) -> Option<Propert
 /// Raw pointer helper used by the render module.
 pub(crate) fn as_void<T>(r: &mut T) -> *mut c_void {
     (r as *mut T).cast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_option_value_handles_special_chars_and_utf8() {
+        assert_eq!(quote_option_value("no"), "no");
+        assert_eq!(quote_option_value("12.5"), "12.5");
+        assert_eq!(quote_option_value("a,b=c"), "%5%a,b=c");
+        assert_eq!(quote_option_value("100%"), "%4%100%");
+        assert_eq!(quote_option_value("hello world"), "%11%hello world");
+        assert_eq!(quote_option_value("\"hi\""), "%4%\"hi\"");
+        assert_eq!(quote_option_value("it's"), "%4%it's");
+        // Byte length, not char count ("é" is 2 UTF-8 bytes).
+        assert_eq!(quote_option_value("café,1"), "%7%café,1");
+    }
+
+    #[test]
+    fn property_from_event_checks_format_and_null() {
+        // id 0 is ("time-pos", MPV_FORMAT_DOUBLE).
+        let mut wrong_int: i64 = 42;
+        let mismatched = mpv_event_property {
+            name: std::ptr::null(),
+            format: MPV_FORMAT_INT64,
+            data: (&raw mut wrong_int).cast(),
+        };
+        assert_eq!(unsafe { property_from_event(0, &mismatched) }, None);
+
+        // MPV_FORMAT_NONE means unavailable -> TimePos(None).
+        let none_ev = mpv_event_property {
+            name: std::ptr::null(),
+            format: MPV_FORMAT_NONE,
+            data: std::ptr::null_mut(),
+        };
+        assert_eq!(
+            unsafe { property_from_event(0, &none_ev) },
+            Some(Property::TimePos(None))
+        );
+
+        // Valid double with matching format.
+        let mut t: f64 = 12.5;
+        let ok_ev = mpv_event_property {
+            name: std::ptr::null(),
+            format: MPV_FORMAT_DOUBLE,
+            data: (&raw mut t).cast(),
+        };
+        assert_eq!(
+            unsafe { property_from_event(0, &ok_ev) },
+            Some(Property::TimePos(Some(12.5)))
+        );
+
+        // Matching format but null data must not dereference.
+        let null_ev = mpv_event_property {
+            name: std::ptr::null(),
+            format: MPV_FORMAT_DOUBLE,
+            data: std::ptr::null_mut(),
+        };
+        assert_eq!(
+            unsafe { property_from_event(0, &null_ev) },
+            Some(Property::TimePos(None))
+        );
+    }
 }

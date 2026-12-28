@@ -235,6 +235,8 @@ struct IntroState {
     /// Auto mode skipped this file's intro already (seeking back into it
     /// then means wanting to see it).
     auto_skipped: bool,
+    /// Auto mode already triggered `next()` for this file's credits.
+    credits_skipped: bool,
 }
 
 /// The sponsors and the like marked in the current video (sponsor.rs).
@@ -351,7 +353,10 @@ fn install_intros(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Sett
             } else {
                 -1.0
             };
-            if mode == "auto" && left <= 0.0 {
+            if mode == "auto"
+                && left <= 0.0
+                && INTRO.with_borrow_mut(|s| !std::mem::replace(&mut s.credits_skipped, true))
+            {
                 let _ = p.next();
             }
             show_skip(&ui, Some("Next episode"), left.max(-1.0));
@@ -483,17 +488,13 @@ fn sponsors(
             s.last_pos = now.end;
             skip_to_end_of(p, now);
             let name = now.kind.name();
-            let secs = (now.end - pos).round() as i64;
-            ui.set_toast(
-                format!(
-                    "{}{} skipped ({}:{:02})",
-                    name[..1].to_uppercase(),
-                    &name[1..],
-                    secs / 60,
-                    secs % 60
-                )
-                .into(),
-            );
+            let mut chars = name.chars();
+            let label = match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            };
+            let secs = (now.end - pos).max(0.0).round() as u64;
+            ui.set_toast(format!("{label} skipped ({}:{:02})", secs / 60, secs % 60).into());
             return None;
         }
         Some(format!("Skip {}", now.kind.name()))
@@ -580,6 +581,8 @@ fn sync_job(p: &Player, subtitles: std::path::PathBuf) -> Result<subsync::Job, S
     })
 }
 
+static SYNC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Show `new` instead of the subtitles on screen. Returns what to undo.
 fn show_synced(p: &Player, job: &subsync::Job, new: Vec<u8>) -> Result<Synced, String> {
     let dir = crate::settings::cache_dir()
@@ -591,8 +594,10 @@ fn show_synced(p: &Player, job: &subsync::Job, new: Vec<u8>) -> Result<Synced, S
         .extension()
         .unwrap_or_default()
         .to_string_lossy();
-    let copy = dir.join(format!("lined-up-{}.{ext}", std::process::id()));
-    std::fs::write(&copy, &new).map_err(|e| format!("{}: {e}", copy.display()))?;
+    let seq = SYNC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let copy = dir.join(format!("lined-up-{}-{seq}.{ext}", std::process::id()));
+    crate::process::atomic_write(&copy, &new, false)
+        .map_err(|e| format!("{}: {e}", copy.display()))?;
     let sid = p.get_string("sid").unwrap_or_else(|| "no".into());
     let delay = p.get_double("sub-delay").unwrap_or(0.0);
     let name = job
@@ -875,7 +880,14 @@ fn install_transcripts(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell
             (Some(_), _) if disc => (false, "Discs can't be transcribed directly: rip the title first.".to_owned()),
             (Some(_), None) => (
                 false,
-                "whisper.cpp is not installed. Run scripts/fetch-whisper.sh (it builds whisper-cli, using the GPU through Vulkan where it can), or install a whisper-cli.".to_owned(),
+                if cfg!(target_os = "macos") {
+                    "whisper.cpp is not installed. Install whisper-cli (for example with Homebrew: `brew install whisper-cpp`) and make sure `whisper-cli` is on your PATH."
+                } else if cfg!(windows) {
+                    "whisper.cpp is not installed. Download whisper-cli from the whisper.cpp releases page and place it on your PATH (or in the player's data folder)."
+                } else {
+                    "whisper.cpp is not installed. Install `whisper-cli` from your distribution or build whisper.cpp and place `whisper-cli` on your PATH."
+                }
+                .to_owned(),
             ),
             (Some(_), Some(_)) => {
                 let model = st.borrow().whisper_model.clone();
@@ -1071,6 +1083,7 @@ struct PartyState {
 
 thread_local! {
     static PARTY: RefCell<PartyState> = RefCell::new(PartyState::default());
+    static PARTY_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The name of the file playing, as the party compares it.
@@ -1104,6 +1117,7 @@ fn install_party(ui: &AppWindow, player: &Rc<Player>) {
     let weak = ui.as_weak();
     ui.on_party_host(move || {
         let Some(ui) = weak.upgrade() else { return };
+        PARTY_GEN.with(|c| c.set(c.get().wrapping_add(1)));
         match party::Party::host(&ui.get_party_name()) {
             Ok(pt) => {
                 ui.set_party_invite(pt.invite.clone().into());
@@ -1123,23 +1137,40 @@ fn install_party(ui: &AppWindow, player: &Rc<Player>) {
     let weak = ui.as_weak();
     ui.on_party_join(move || {
         let Some(ui) = weak.upgrade() else { return };
+        let address = ui.get_party_join_address().to_string();
+        let name = ui.get_party_name().to_string();
+        let req = PARTY_GEN.with(|c| {
+            let next = c.get().wrapping_add(1);
+            c.set(next);
+            next
+        });
         ui.set_party_status("Joining…".into());
-        match party::Party::join(&ui.get_party_join_address(), &ui.get_party_name()) {
-            Ok(pt) => {
-                ui.set_party_mode(2);
-                ui.set_party_status("Joined: open the same file as the host.".into());
-                PARTY.with_borrow_mut(|s| {
-                    *s = PartyState {
-                        party: Some(pt),
-                        ..Default::default()
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let result = party::Party::join(&address, &name);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if PARTY_GEN.with(|c| c.get() != req) {
+                    return;
+                }
+                match result {
+                    Ok(pt) => {
+                        ui.set_party_mode(2);
+                        ui.set_party_status("Joined: open the same file as the host.".into());
+                        PARTY.with_borrow_mut(|s| {
+                            *s = PartyState {
+                                party: Some(pt),
+                                ..Default::default()
+                            }
+                        });
                     }
-                });
-            }
-            Err(e) => ui.set_party_status(format!("Couldn't join: {e}").into()),
-        }
+                    Err(e) => ui.set_party_status(format!("Couldn't join: {e}").into()),
+                }
+            });
+        });
     });
     let weak = ui.as_weak();
     ui.on_party_leave(move || {
+        PARTY_GEN.with(|c| c.set(c.get().wrapping_add(1)));
         PARTY.with_borrow_mut(|s| *s = PartyState::default());
         if let Some(ui) = weak.upgrade() {
             ui.set_party_mode(0);

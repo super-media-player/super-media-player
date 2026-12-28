@@ -33,17 +33,35 @@ fn entries(p: &Player) -> Vec<Entry> {
         .collect()
 }
 
+const MAX_PLAYLIST_BYTES: u64 = 16 * 1024 * 1024;
+
 // ---- reading ----
 
 /// The entries of a playlist file, paths made absolute against its folder.
 pub fn read(path: &Path) -> std::io::Result<Vec<Entry>> {
-    let base = path.parent().unwrap_or(Path::new("/"));
-    let mut list = playlist::parse(&std::fs::read(path)?, base);
+    use std::io::Read;
+    let base = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PLAYLIST_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PLAYLIST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "playlist file is too large",
+        ));
+    }
+    let mut list = playlist::parse(&bytes, base);
     // Made on another computer or a phone: the files may lie beside it.
     for e in list.iter_mut().filter(|e| !e.is_link()) {
-        let beside = base.join(playlist::file_name(&e.file));
-        if !Path::new(&e.file).exists() && beside.exists() {
-            e.file = beside.to_string_lossy().into_owned();
+        let name = playlist::file_name(&e.file);
+        if !name.is_empty() && name != "." && name != ".." {
+            let beside = base.join(name);
+            if !Path::new(&e.file).exists() && beside.is_file() {
+                e.file = beside.to_string_lossy().into_owned();
+            }
         }
     }
     Ok(list)
@@ -210,14 +228,17 @@ fn write_playlist(ui: &AppWindow, mut path: std::path::PathBuf, list: &[Entry]) 
     let xspf = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("xspf"));
-    let folder = path.parent().unwrap_or(Path::new("/"));
+    let folder = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let text = if xspf {
         playlist::write_xspf(list)
     } else {
         playlist::write_m3u(&playlist::relative_to(list, folder))
     };
     ui.set_toast(
-        match std::fs::write(&path, text) {
+        match crate::process::atomic_write(&path, text.as_bytes(), false) {
             Ok(()) => format!("Saved {} items to {}", list.len(), path.display()),
             Err(e) => format!("Couldn't save the playlist: {e}"),
         }

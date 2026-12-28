@@ -12,9 +12,13 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Model: settings name, file, SHA-256, size in bytes.
 pub const MODELS: &[(&str, &str, &str, u64)] = &[
@@ -85,7 +89,7 @@ pub fn whisper_cli() -> Option<PathBuf> {
             }
         }
     }
-    c.into_iter().find(|p| p.is_file())
+    c.into_iter().find(|p| crate::process::is_executable(p))
 }
 
 fn model_dir() -> Option<PathBuf> {
@@ -112,13 +116,16 @@ pub fn download_model(
     progress: impl Fn(f32),
 ) -> Result<PathBuf, String> {
     let (_, file, want, size) = model_info(name).ok_or("unknown model")?;
-    let dir = model_dir().ok_or("no data folder (HOME is not set)")?;
+    let dir = model_dir().ok_or("no data folder")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let dest = dir.join(file);
-    let part = dest.with_extension("part");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part = dir.join(format!("{file}.{}.{seq}.part", std::process::id()));
     let resp = ureq::get(&format!("{MODEL_URL}/{file}"))
         .config()
-        .timeout_connect(Some(std::time::Duration::from_secs(20)))
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(15)))
         .build()
         .header(
             "User-Agent",
@@ -145,7 +152,12 @@ pub fn download_model(
                 got += n as u64;
                 progress((got as f64 / *size as f64) as f32);
             }
-            Err(e) => break Err(format!("download failed: {e}")),
+            Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    break Err("Cancelled".to_owned());
+                }
+                break Err(format!("download failed: {e}"));
+            }
         }
     };
     drop(out);
@@ -188,11 +200,21 @@ pub fn existing_subtitles(source: &str) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .filter(|e| {
+            let path = e.path();
             e.file_name()
                 .to_string_lossy()
                 .starts_with(&format!("{k}-"))
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
         })
-        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            if !m.is_file() || m.len() == 0 {
+                return None;
+            }
+            Some((m.modified().ok()?, e.path()))
+        })
         .collect();
     found.sort();
     found.pop().map(|(_, p)| p)
@@ -248,7 +270,8 @@ pub fn run(job: &Job, cancel: &AtomicBool, progress: impl Fn(Step)) -> Result<Pa
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
 
     // 16 kHz mono is what whisper listens to.
-    let wav = dir.join(format!("{}.wav", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let wav = dir.join(format!("transcribe-{}-{seq}.wav", std::process::id()));
     let d = crate::pcm::Decode {
         source: &job.source,
         out: &wav,
@@ -277,41 +300,72 @@ pub fn run(job: &Job, cancel: &AtomicBool, progress: impl Fn(Step)) -> Result<Pa
         cmd.arg("-tr");
     }
     // Next to a packaged whisper-cli are its own libraries.
-    if let Some(dir) = cli.parent() {
+    if let Some(dir) = cli.parent()
+        && dir.join("lib").is_dir()
+    {
+        let var = if cfg!(target_os = "macos") {
+            "DYLD_LIBRARY_PATH"
+        } else if cfg!(windows) {
+            "PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
         let mut paths = vec![dir.to_path_buf(), dir.join("lib")];
-        if let Some(old) = std::env::var_os("LD_LIBRARY_PATH") {
+        if let Some(old) = std::env::var_os(var) {
             paths.extend(std::env::split_paths(&old));
         }
         if let Ok(joined) = std::env::join_paths(paths) {
-            cmd.env("LD_LIBRARY_PATH", joined);
+            cmd.env(var, joined);
         }
     }
-    let mut child = cmd
+    let spawned = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{}: {e}", cli.display()));
-    let result = match &mut child {
-        Ok(child) => {
+    let result = match spawned {
+        Ok(mut child) => {
             let stderr = child.stderr.take();
+            let child = Mutex::new(child);
+            let done = AtomicBool::new(false);
             let mut last_lines = Vec::new();
-            if let Some(err) = stderr {
-                for line in BufReader::new(err).lines().map_while(Result::ok) {
-                    if cancel.load(Ordering::Relaxed) {
-                        let _ = child.kill();
-                        break;
+            std::thread::scope(|s| {
+                // Kill whisper-cli promptly on cancel even when stderr is quiet.
+                s.spawn(|| {
+                    while !done.load(Ordering::Acquire) {
+                        if cancel.load(Ordering::Relaxed) {
+                            if let Ok(mut c) = child.lock() {
+                                let _ = c.kill();
+                            }
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
                     }
-                    if let Some(pc) = parse_progress(&line) {
-                        progress(Step::Recognise(pc));
-                    } else if !line.trim().is_empty() {
-                        last_lines.push(line);
-                        if last_lines.len() > 6 {
-                            last_lines.remove(0);
+                });
+                if let Some(err) = stderr {
+                    for line in BufReader::new(err).lines().map_while(Result::ok) {
+                        if cancel.load(Ordering::Relaxed) {
+                            if let Ok(mut c) = child.lock() {
+                                let _ = c.kill();
+                            }
+                            break;
+                        }
+                        if let Some(pc) = parse_progress(&line) {
+                            progress(Step::Recognise(pc));
+                        } else if !line.trim().is_empty() {
+                            last_lines.push(line);
+                            if last_lines.len() > 6 {
+                                last_lines.remove(0);
+                            }
                         }
                     }
                 }
-            }
-            let status = child.wait();
+                done.store(true, Ordering::Release);
+            });
+            let status = child
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .wait();
             if cancel.load(Ordering::Relaxed) {
                 Err("Cancelled".to_owned())
             } else {
@@ -324,7 +378,7 @@ pub fn run(job: &Job, cancel: &AtomicBool, progress: impl Fn(Step)) -> Result<Pa
                 }
             }
         }
-        Err(e) => Err(e.clone()),
+        Err(e) => Err(e),
     };
     let _ = std::fs::remove_file(&wav);
     if result.is_err() {
@@ -354,23 +408,36 @@ pub use casting::convert::{parse_time, strip_markup};
 /// Lines of an SRT or WebVTT file. Markup (`<i>`, `{\an8}`) is removed.
 pub fn parse_subtitles(text: &str) -> Vec<Line> {
     let mut out = Vec::new();
-    let text = text.replace("\r\n", "\n");
-    for block in text.split("\n\n") {
-        let mut lines = block.lines().map(str::trim).filter(|l| !l.is_empty());
-        let Some(timing) = lines.by_ref().find(|l| l.contains("-->")) else {
-            continue;
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut block: Vec<&str> = Vec::new();
+    let mut flush = |lines: &mut Vec<&str>| {
+        if lines.is_empty() {
+            return;
+        }
+        let mut iter = lines.drain(..);
+        let Some(timing) = iter.by_ref().find(|l| l.contains("-->")) else {
+            return;
         };
         let Some(time) = timing.split("-->").next().and_then(parse_time) else {
-            continue;
+            return;
         };
-        let words: Vec<String> = lines.map(strip_markup).filter(|l| !l.is_empty()).collect();
+        let words: Vec<String> = iter.map(strip_markup).filter(|l| !l.is_empty()).collect();
         if !words.is_empty() {
             out.push(Line {
                 time,
                 text: words.join(" "),
             });
         }
+    };
+    for raw in normalized.split('\n') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            flush(&mut block);
+        } else {
+            block.push(trimmed);
+        }
     }
+    flush(&mut block);
     out
 }
 
@@ -413,6 +480,21 @@ mod tests {
         );
         let vtt = "WEBVTT\n\n00:05.000 --> 00:06.000\nShort time\n";
         assert_eq!(parse_subtitles(vtt)[0].time, 5.0);
+        // Bare CR and whitespace-only cue separator lines.
+        let weird = "1\r00:00:01,000 --> 00:00:02,000\rFirst\r   \r2\r00:00:03,000 --> 00:00:04,000\rSecond";
+        assert_eq!(
+            parse_subtitles(weird),
+            vec![
+                Line {
+                    time: 1.0,
+                    text: "First".into()
+                },
+                Line {
+                    time: 3.0,
+                    text: "Second".into()
+                },
+            ]
+        );
         assert_eq!(search(&l, "PASSWORD sword", 10).len(), 1);
         assert_eq!(search(&l, "nothing", 10).len(), 0);
         assert_eq!(

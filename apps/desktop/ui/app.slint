@@ -858,7 +858,7 @@ export component AppWindow inherits Window {
 
     // ---- your shortcuts and mouse actions (shortcuts.rs) ----
     // A key press: true when one of your shortcuts took it.
-    callback key-binding(string, bool, bool, bool) -> bool;
+    callback key-binding(string, bool, bool, bool, bool) -> bool;
     // The skins' menu at this place, or far enough to the left that a
     // sub-menu (280px each) has room beside it: Slint keeps menus inside the
     // window, so it would open over the first one. Also called by main.rs, for
@@ -874,7 +874,7 @@ export component AppWindow inherits Window {
     in property <string> scripts-off;
     in-out property <bool> s-scripts: true;
     changed settings-open => { if (root.settings-open) { root.scripts-action("show", ""); } }
-    callback shortcut-capture(string, bool, bool, bool) -> string;
+    callback shortcut-capture(string, bool, bool, bool, bool) -> string;
     callback shortcut-add(string, int);
     callback shortcut-remove(int);
     callback mouse-action(string);
@@ -1260,6 +1260,8 @@ export component AppWindow inherits Window {
     // ---- advanced navigation (nav.slint, navigation.rs) ----
     in-out property <bool> s-nav-enabled: false;
     in-out property <bool> s-nav-docked: true;
+    changed s-nav-enabled => { root.nav-act("sync", 0); }
+    changed s-nav-docked => { root.nav-act("sync", 0); }
     in property <NavState> nav-state;
     in property <[string]> nav-step-labels;
     in property <[string]> nav-turn-labels;
@@ -1693,7 +1695,8 @@ export component AppWindow inherits Window {
         focus-lost(reason) => { root.key-let-go(); }
         key-pressed(e) => {
             root.poke-controls();
-            if (root.key-binding(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift)) { return accept; }
+            if (root.key-binding(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta)) { return accept; }
+            if (e.modifiers.meta) { return reject; }
             // Advanced navigation: steps of the chosen size, frames, the
             // J / K / L shuttle and fine speed. Everything else as usual.
             if (root.s-nav-enabled && !root.idle) {
@@ -3429,7 +3432,7 @@ export component AppWindow inherits Window {
             mouse-wheel <=> root.s-mouse-wheel;
             mouse-double <=> root.s-mouse-double;
             mouse-middle <=> root.s-mouse-middle;
-            shortcut-capture(t, c, a, s) => { return root.shortcut-capture(t, c, a, s); }
+            shortcut-capture(t, c, a, s, m) => { return root.shortcut-capture(t, c, a, s, m); }
             shortcut-add(k, i) => { root.shortcut-add(k, i); }
             shortcut-remove(i) => { root.shortcut-remove(i); }
             scripts <=> root.s-scripts;

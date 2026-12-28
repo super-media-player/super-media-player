@@ -51,16 +51,24 @@ pub enum Menu {
 type Nav = *mut c_void;
 
 macro_rules! nav_functions {
-    ($( $name:ident : fn($($arg:ty),*) $(-> $ret:ty)?; )*) => {
+    (
+        nav { $( $name:ident : fn($($arg:ty),*) $(-> $ret:ty)?; )* }
+        read { $( $rname:ident : fn($($rarg:ty),*) $(-> $rret:ty)?; )* }
+    ) => {
         #[allow(non_snake_case)]
         struct Lib {
             _lib: libloading::Library,
+            _dvdread: Option<libloading::Library>,
             $( $name: unsafe extern "C" fn($($arg),*) $(-> $ret)?, )*
+            $( $rname: unsafe extern "C" fn($($rarg),*) $(-> $rret)?, )*
         }
 
         #[allow(non_snake_case)]
         impl Lib {
-            unsafe fn from_library(lib: libloading::Library) -> Option<Self> {
+            unsafe fn from_libraries(
+                lib: libloading::Library,
+                dvdread: Option<libloading::Library>,
+            ) -> Option<Self> {
                 $(
                     let $name = unsafe {
                         *lib.get::<unsafe extern "C" fn($($arg),*) $(-> $ret)?>(
@@ -68,51 +76,68 @@ macro_rules! nav_functions {
                         ).ok()?
                     };
                 )*
-                Some(Self { _lib: lib, $($name,)* })
+                $(
+                    let $rname = unsafe {
+                        let sym = concat!(stringify!($rname), "\0").as_bytes();
+                        match dvdread
+                            .as_ref()
+                            .and_then(|r| r.get::<unsafe extern "C" fn($($rarg),*) $(-> $rret)?>(sym).ok())
+                            .or_else(|| lib.get::<unsafe extern "C" fn($($rarg),*) $(-> $rret)?>(sym).ok())
+                        {
+                            Some(f) => *f,
+                            None => return None,
+                        }
+                    };
+                )*
+                Some(Self { _lib: lib, _dvdread: dvdread, $($name,)* $($rname,)* })
             }
         }
     };
 }
 
 nav_functions! {
-    dvdnav_open: fn(*mut Nav, *const c_char) -> i32;
-    dvdnav_close: fn(Nav) -> i32;
-    dvdnav_err_to_string: fn(Nav) -> *const c_char;
-    dvdnav_set_readahead_flag: fn(Nav, i32) -> i32;
-    dvdnav_set_PGC_positioning_flag: fn(Nav, i32) -> i32;
-    dvdnav_set_region_mask: fn(Nav, i32) -> i32;
-    dvdnav_menu_language_select: fn(Nav, *mut c_char) -> i32;
-    dvdnav_audio_language_select: fn(Nav, *mut c_char) -> i32;
-    dvdnav_spu_language_select: fn(Nav, *mut c_char) -> i32;
-    dvdnav_get_next_block: fn(Nav, *mut u8, *mut i32, *mut i32) -> i32;
-    dvdnav_still_skip: fn(Nav) -> i32;
-    dvdnav_wait_skip: fn(Nav) -> i32;
-    dvdnav_menu_call: fn(Nav, c_int) -> i32;
-    dvdnav_title_play: fn(Nav, i32) -> i32;
-    dvdnav_current_title_info: fn(Nav, *mut i32, *mut i32) -> i32;
-    dvdnav_get_position: fn(Nav, *mut u32, *mut u32) -> i32;
-    dvdnav_sector_search: fn(Nav, i64, i32) -> i32;
-    dvdnav_next_pg_search: fn(Nav) -> i32;
-    dvdnav_prev_pg_search: fn(Nav) -> i32;
-    dvdnav_get_current_highlight: fn(Nav, *mut i32) -> i32;
-    dvdnav_get_current_nav_pci: fn(Nav) -> *const u8;
-    dvdnav_upper_button_select: fn(Nav, *const u8) -> i32;
-    dvdnav_lower_button_select: fn(Nav, *const u8) -> i32;
-    dvdnav_left_button_select: fn(Nav, *const u8) -> i32;
-    dvdnav_right_button_select: fn(Nav, *const u8) -> i32;
-    dvdnav_button_select: fn(Nav, *const u8, i32) -> i32;
-    dvdnav_button_activate: fn(Nav, *const u8) -> i32;
-    dvdnav_button_select_and_activate: fn(Nav, *const u8, i32) -> i32;
-    dvdnav_get_video_aspect: fn(Nav) -> u8;
-    dvdnav_is_domain_vts: fn(Nav) -> i8;
-    dvdnav_get_angle_info: fn(Nav, *mut i32, *mut i32) -> i32;
-    dvdnav_get_title_string: fn(Nav, *mut *const c_char) -> i32;
-    // libdvdread, which libdvdnav depends on.
-    DVDOpen: fn(*const c_char) -> *mut c_void;
-    DVDClose: fn(*mut c_void);
-    DVDOpenFile: fn(*mut c_void, c_int, c_int) -> *mut c_void;
-    DVDCloseFile: fn(*mut c_void);
-    DVDReadBytes: fn(*mut c_void, *mut c_void, usize) -> isize;
+    nav {
+        dvdnav_open: fn(*mut Nav, *const c_char) -> i32;
+        dvdnav_close: fn(Nav) -> i32;
+        dvdnav_err_to_string: fn(Nav) -> *const c_char;
+        dvdnav_set_readahead_flag: fn(Nav, i32) -> i32;
+        dvdnav_set_PGC_positioning_flag: fn(Nav, i32) -> i32;
+        dvdnav_set_region_mask: fn(Nav, i32) -> i32;
+        dvdnav_menu_language_select: fn(Nav, *mut c_char) -> i32;
+        dvdnav_audio_language_select: fn(Nav, *mut c_char) -> i32;
+        dvdnav_spu_language_select: fn(Nav, *mut c_char) -> i32;
+        dvdnav_get_next_block: fn(Nav, *mut u8, *mut i32, *mut i32) -> i32;
+        dvdnav_still_skip: fn(Nav) -> i32;
+        dvdnav_wait_skip: fn(Nav) -> i32;
+        dvdnav_menu_call: fn(Nav, c_int) -> i32;
+        dvdnav_title_play: fn(Nav, i32) -> i32;
+        dvdnav_current_title_info: fn(Nav, *mut i32, *mut i32) -> i32;
+        dvdnav_get_position: fn(Nav, *mut u32, *mut u32) -> i32;
+        dvdnav_sector_search: fn(Nav, i64, i32) -> i32;
+        dvdnav_next_pg_search: fn(Nav) -> i32;
+        dvdnav_prev_pg_search: fn(Nav) -> i32;
+        dvdnav_get_current_highlight: fn(Nav, *mut i32) -> i32;
+        dvdnav_get_current_nav_pci: fn(Nav) -> *const u8;
+        dvdnav_upper_button_select: fn(Nav, *const u8) -> i32;
+        dvdnav_lower_button_select: fn(Nav, *const u8) -> i32;
+        dvdnav_left_button_select: fn(Nav, *const u8) -> i32;
+        dvdnav_right_button_select: fn(Nav, *const u8) -> i32;
+        dvdnav_button_select: fn(Nav, *const u8, i32) -> i32;
+        dvdnav_button_activate: fn(Nav, *const u8) -> i32;
+        dvdnav_button_select_and_activate: fn(Nav, *const u8, i32) -> i32;
+        dvdnav_get_video_aspect: fn(Nav) -> u8;
+        dvdnav_is_domain_vts: fn(Nav) -> i8;
+        dvdnav_get_angle_info: fn(Nav, *mut i32, *mut i32) -> i32;
+        dvdnav_get_title_string: fn(Nav, *mut *const c_char) -> i32;
+    }
+    read {
+        // libdvdread, loaded explicitly for Windows/macOS and falling back to libdvdnav on Linux.
+        DVDOpen: fn(*const c_char) -> *mut c_void;
+        DVDClose: fn(*mut c_void);
+        DVDOpenFile: fn(*mut c_void, c_int, c_int) -> *mut c_void;
+        DVDCloseFile: fn(*mut c_void);
+        DVDReadBytes: fn(*mut c_void, *mut c_void, usize) -> isize;
+    }
 }
 
 fn lib() -> Option<&'static Lib> {
@@ -123,8 +148,14 @@ fn lib() -> Option<&'static Lib> {
             "libdvdnav-4.dll",
             "libdvdnav.4.dylib",
         ])?;
+        let dvdread = crate::disc::open_bundled_library(&[
+            "libdvdread.so.8",
+            "libdvdread.so.7",
+            "libdvdread-8.dll",
+            "libdvdread.8.dylib",
+        ]);
         // SAFETY: the signatures are those of dvdnav.h and dvd_reader.h.
-        let lib = unsafe { Lib::from_library(lib) };
+        let lib = unsafe { Lib::from_libraries(lib, dvdread) };
         if lib.is_none() {
             log::warn!("libdvdnav is too old for DVD menus");
         }
@@ -290,8 +321,20 @@ impl Machine {
     /// Open a drive, image or disc folder. Blocks while the drive reads.
     pub fn open(device: &str, language: &str) -> Result<Self, String> {
         let lib = lib().ok_or("libdvdnav is missing")?;
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            CString::new(std::path::Path::new(device).as_os_str().as_bytes())
+                .map_err(|_| "bad path")?
+        };
+        #[cfg(not(unix))]
         let path = CString::new(device).map_err(|_| "bad path")?;
         let allowed = regions(lib, &path);
+        let lang = if language.len() >= 2 && language.is_ascii() {
+            &language.as_bytes()[..2]
+        } else {
+            b"en"
+        };
         let mut nav: Nav = std::ptr::null_mut();
         // SAFETY: `nav` is only used when the open succeeded.
         unsafe {
@@ -308,7 +351,7 @@ impl Machine {
                 lib.dvdnav_spu_language_select,
             ] {
                 let mut code = [0u8; 3];
-                code[..2].copy_from_slice(&language.as_bytes()[..2]);
+                code[..2].copy_from_slice(lang);
                 f(nav, code.as_mut_ptr().cast());
             }
         }
@@ -432,6 +475,10 @@ impl Machine {
                         unsafe { (self.lib.dvdnav_still_skip)(self.nav) };
                         continue;
                     }
+                    let len = usize::try_from(len).unwrap_or(0).min(BLOCK);
+                    if len < 4 {
+                        return Step::Halt(Halt::Still(None));
+                    }
                     let secs = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
                     return Step::Halt(Halt::Still(
                         (0..0xff).contains(&secs).then_some(secs as u32),
@@ -441,40 +488,52 @@ impl Machine {
                     unsafe { (self.lib.dvdnav_wait_skip)(self.nav) };
                 }
                 EV_CLUT => {
-                    for (i, c) in self.clut.iter_mut().enumerate() {
-                        *c = u32::from_ne_bytes(
-                            buf[i * 4..i * 4 + 4].try_into().unwrap_or_default(),
-                        );
+                    let len = usize::try_from(len).unwrap_or(0).min(BLOCK);
+                    if len >= 64 {
+                        for (i, c) in self.clut.iter_mut().enumerate() {
+                            *c = u32::from_ne_bytes(
+                                buf[i * 4..i * 4 + 4].try_into().unwrap_or_default(),
+                            );
+                        }
                     }
                 }
                 EV_SPU_STREAM => {
-                    let n = |i: usize| {
-                        i32::from_ne_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap_or_default())
-                    };
-                    let wide = unsafe { (self.lib.dvdnav_get_video_aspect)(self.nav) } == 3;
-                    let stream = if wide { n(0) } else { n(1) };
-                    self.spu_stream = stream & 0x1f;
-                    self.subtitle = (stream & 0x80 == 0 && stream >= 0).then_some(stream & 0x1f);
+                    let len = usize::try_from(len).unwrap_or(0).min(BLOCK);
+                    if len >= 8 {
+                        let n = |i: usize| {
+                            i32::from_ne_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap_or_default())
+                        };
+                        let wide = unsafe { (self.lib.dvdnav_get_video_aspect)(self.nav) } == 3;
+                        let stream = if wide { n(0) } else { n(1) };
+                        self.spu_stream = stream & 0x1f;
+                        self.subtitle = (stream & 0x80 == 0 && stream >= 0).then_some(stream & 0x1f);
+                    }
                 }
                 EV_AUDIO_STREAM => {
-                    let n = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
-                    self.audio = (0..8).contains(&n).then_some(n);
+                    let len = usize::try_from(len).unwrap_or(0).min(BLOCK);
+                    if len >= 4 {
+                        let n = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                        self.audio = (0..8).contains(&n).then_some(n);
+                    }
                 }
                 EV_CELL => {
-                    let n = |at: usize| {
-                        i64::from_ne_bytes(buf[at..at + 8].try_into().unwrap_or_default())
-                    };
-                    self.pgc_length = n(24);
-                    self.new_cell = true;
-                    let (in_title, (title, _)) = (self.in_title(), self.title());
-                    if let Some(d) = self.drain.as_mut() {
-                        let start = n(32);
-                        let left = !in_title
-                            || title != d.title
-                            || d.cell_start.is_some_and(|s| start <= s);
-                        d.cell_start = Some(start);
-                        if left {
-                            self.drain = None;
+                    let len = usize::try_from(len).unwrap_or(0).min(BLOCK);
+                    if len >= 40 {
+                        let n = |at: usize| {
+                            i64::from_ne_bytes(buf[at..at + 8].try_into().unwrap_or_default())
+                        };
+                        self.pgc_length = n(24);
+                        self.new_cell = true;
+                        let (in_title, (title, _)) = (self.in_title(), self.title());
+                        if let Some(d) = self.drain.as_mut() {
+                            let start = n(32);
+                            let left = !in_title
+                                || title != d.title
+                                || d.cell_start.is_some_and(|s| start <= s);
+                            d.cell_start = Some(start);
+                            if left {
+                                self.drain = None;
+                            }
                         }
                     }
                 }

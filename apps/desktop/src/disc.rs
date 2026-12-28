@@ -604,19 +604,36 @@ pub fn plan_path(path: &Path) -> Option<DiscPlan> {
 /// compression byte right before the name), then falls back to the size.
 fn image_kind(path: &Path) -> DiscKind {
     use std::io::Read;
+    const MAX_SCAN: usize = 64 << 20;
+    const CHUNK: usize = 64 * 1024;
+    const OVERLAP: usize = 16;
     let scan = || -> Option<DiscKind> {
         let mut f = std::fs::File::open(path).ok()?;
-        let mut buf = vec![0u8; 64 << 20];
-        let n = f.read(&mut buf).ok()?;
-        let hay = &buf[..n];
-        let has = |needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
-        if has(b"\x08BDMV") || has(b"\x04BDMV") {
-            Some(DiscKind::Bluray)
-        } else if has(b"\x08VIDEO_TS") {
-            Some(DiscKind::Dvd)
-        } else {
-            None
+        let mut buf = vec![0u8; OVERLAP + CHUNK];
+        let mut keep = 0usize;
+        let mut scanned = 0usize;
+        let mut saw_dvd = false;
+        while scanned < MAX_SCAN {
+            let to_read = CHUNK.min(MAX_SCAN - scanned);
+            let n = f.read(&mut buf[keep..keep + to_read]).ok()?;
+            if n == 0 {
+                break;
+            }
+            scanned += n;
+            let hay_len = keep + n;
+            let hay = &buf[..hay_len];
+            let has = |needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+            if has(b"\x08BDMV") || has(b"\x04BDMV") {
+                return Some(DiscKind::Bluray);
+            }
+            if has(b"\x08VIDEO_TS") {
+                saw_dvd = true;
+            }
+            let next_keep = hay_len.min(OVERLAP);
+            buf.copy_within(hay_len - next_keep..hay_len, 0);
+            keep = next_keep;
         }
+        saw_dvd.then_some(DiscKind::Dvd)
     };
     scan().unwrap_or_else(|| {
         // A dual-layer DVD holds at most 8.5 GB.
@@ -696,11 +713,30 @@ pub fn open_bundled_library(names: &[&str]) -> Option<libloading::Library> {
         dirs.extend(std::env::split_paths(&dev));
     }
     names.iter().find_map(|n| {
-        let candidates = dirs.iter().map(|d| d.join(n)).chain([PathBuf::from(n)]);
-        candidates
-            .filter(|c| !c.is_absolute() || c.exists())
+        if let Some(lib) = dirs
+            .iter()
+            .map(|d| d.join(n))
+            .filter(|c| c.exists())
             // SAFETY: these libraries have no unsafe load-time side effects.
             .find_map(|c| unsafe { libloading::Library::new(&c) }.ok())
+        {
+            return Some(lib);
+        }
+        #[cfg(windows)]
+        {
+            const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+            // SAFETY: restrict bare DLL search to System32 so CWD DLL hijacking is impossible.
+            unsafe {
+                libloading::os::windows::Library::load_with_flags(*n, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            }
+            .ok()
+            .map(Into::into)
+        }
+        #[cfg(not(windows))]
+        {
+            // SAFETY: these libraries have no unsafe load-time side effects.
+            unsafe { libloading::Library::new(*n) }.ok()
+        }
     })
 }
 
@@ -752,11 +788,16 @@ pub fn audio_tracks(toc: &[(u8, u32, bool)]) -> Vec<CdTrack> {
         return Vec::new();
     };
     toc.windows(2)
-        .filter(|w| !w[0].2 && w[1].1 > w[0].1)
-        .map(|w| CdTrack {
-            number: w[0].0,
-            start: w[0].1 - origin,
-            frames: w[1].1 - w[0].1,
+        .filter_map(|w| {
+            if w[0].2 || w[1].1 <= w[0].1 {
+                return None;
+            }
+            let start = w[0].1.checked_sub(origin)?;
+            Some(CdTrack {
+                number: w[0].0,
+                start,
+                frames: w[1].1 - w[0].1,
+            })
         })
         .collect()
 }
@@ -988,14 +1029,13 @@ pub(crate) mod toc {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 
-    const CDROMREADTOCHDR: u64 = 0x5305;
-    const CDROMREADTOCENTRY: u64 = 0x5306;
-    const CDROM_DRIVE_STATUS: u64 = 0x5326;
-    const CDSL_CURRENT: i32 = i32::MAX;
+    const CDROMREADTOCHDR: libc::Ioctl = 0x5305;
+    const CDROMREADTOCENTRY: libc::Ioctl = 0x5306;
+    const CDROM_DRIVE_STATUS: libc::Ioctl = 0x5326;
+    const CDSL_CURRENT: libc::c_int = i32::MAX;
     const CDROM_LBA: u8 = 0x01;
     const CDROM_LEADOUT: u8 = 0xAA;
     const CDROM_DATA_TRACK: u8 = 0x04;
-    const O_NONBLOCK: i32 = 0o4000;
 
     #[repr(C)]
     struct TocHeader {
@@ -1014,15 +1054,11 @@ pub(crate) mod toc {
         datamode: u8,
     }
 
-    unsafe extern "C" {
-        fn ioctl(fd: i32, request: u64, ...) -> i32;
-    }
-
     /// Non-blocking, so an open tray or empty drive fails fast.
     fn open(device: &str) -> Option<std::fs::File> {
         std::fs::File::options()
             .read(true)
-            .custom_flags(O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK)
             .open(device)
             .ok()
     }
@@ -1030,7 +1066,7 @@ pub(crate) mod toc {
     /// CDS_NO_INFO (0), CDS_NO_DISC (1), CDS_TRAY_OPEN (2), CDS_DRIVE_NOT_READY (3), CDS_DISC_OK (4).
     pub fn drive_status(device: &str) -> Option<i32> {
         let file = open(device)?;
-        let rc = unsafe { ioctl(file.as_raw_fd(), CDROM_DRIVE_STATUS, CDSL_CURRENT) };
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), CDROM_DRIVE_STATUS, CDSL_CURRENT) };
         (rc >= 0).then_some(rc)
     }
 
@@ -1047,7 +1083,7 @@ pub(crate) mod toc {
         file.read_at(&mut buf, 16 * 2048).is_ok()
     }
 
-    const SG_IO: u64 = 0x2285;
+    const SG_IO: libc::Ioctl = 0x2285;
     const SG_DXFER_FROM_DEV: i32 = -3;
 
     /// `struct sg_io_hdr` (scsi/sg.h).
@@ -1118,7 +1154,7 @@ pub(crate) mod toc {
             duration: 0,
             info: 0,
         };
-        let rc = unsafe { ioctl(fd, SG_IO, &mut hdr) };
+        let rc = unsafe { libc::ioctl(fd, SG_IO, &mut hdr) };
         if rc != 0 || hdr.status != 0 || hdr.host_status != 0 || hdr.driver_status != 0 {
             return None;
         }
@@ -1145,7 +1181,7 @@ pub(crate) mod toc {
         let file = open(device)?;
         let fd = file.as_raw_fd();
         let mut header = TocHeader { first: 0, last: 0 };
-        if unsafe { ioctl(fd, CDROMREADTOCHDR, &mut header) } != 0
+        if unsafe { libc::ioctl(fd, CDROMREADTOCHDR, &mut header) } != 0
             || header.first == 0
             || header.last < header.first
             || header.last > 99
@@ -1160,7 +1196,7 @@ pub(crate) mod toc {
                 lba: 0,
                 datamode: 0,
             };
-            let ok = unsafe { ioctl(fd, CDROMREADTOCENTRY, &mut e) } == 0;
+            let ok = unsafe { libc::ioctl(fd, CDROMREADTOCENTRY, &mut e) } == 0;
             (ok && e.lba >= 0).then_some((
                 track,
                 e.lba as u32,

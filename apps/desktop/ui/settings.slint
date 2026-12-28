@@ -78,7 +78,7 @@ export component SettingsPanel inherits Rectangle {
     in-out property <int> mouse-wheel;
     in-out property <int> mouse-double;
     in-out property <int> mouse-middle;
-    callback shortcut-capture(string, bool, bool, bool) -> string;
+    callback shortcut-capture(string, bool, bool, bool, bool) -> string;
     callback shortcut-add(string, int);
     callback shortcut-remove(int);
     in-out property <bool> scripts;
@@ -731,7 +731,7 @@ export component SettingsPanel inherits Rectangle {
                                 TouchArea { mouse-cursor: pointer; clicked => { capture-focus.focus(); } }
                                 capture-focus := FocusScope {
                                     key-pressed(e) => {
-                                        let k = root.shortcut-capture(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift);
+                                        let k = root.shortcut-capture(e.text, e.modifiers.control, e.modifiers.alt, e.modifiers.shift, e.modifiers.meta);
                                         if (k != "") { capture.keys = k; }
                                         accept
                                     }

@@ -199,6 +199,9 @@ pub fn parse(body: &[u8], id: &str) -> Vec<Segment> {
 /// yt-dlp's check) are left out; touching ones are joined under the first
 /// one's name.
 pub fn skips(segments: &[Segment], level: &str, duration: f64) -> Vec<Skip> {
+    if !duration.is_finite() || duration <= 0.0 {
+        return Vec::new();
+    }
     let mut out: Vec<Skip> = Vec::new();
     for s in segments.iter().filter(|s| s.kind.in_level(level)) {
         let start = if s.start <= 1.0 { 0.0 } else { s.start };
@@ -340,6 +343,10 @@ mod tests {
         assert_eq!((all[2].end, all[2].kind), (600.0, Kind::Ending));
         // A different video length: nothing fits but what has no length.
         assert_eq!(skips(&s, "all", 500.0).len(), 1);
+        // Invalid or non-positive durations return no skips.
+        for bad in [0.0, -10.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(skips(&s, "all", bad).is_empty(), "duration={bad}");
+        }
     }
 
     #[test]

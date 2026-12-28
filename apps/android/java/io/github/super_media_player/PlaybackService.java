@@ -51,6 +51,14 @@ public class PlaybackService extends Service {
     private static final String BACK = "back";
     private static final String FORWARD = "forward";
     private static final String CLOSE = "stop";
+    private static final long WAKE_TIMEOUT_MS = 4 * 60 * 60 * 1000L;
+
+    static {
+        try {
+            System.loadLibrary("super_media_player");
+        } catch (Throwable ignored) {
+        }
+    }
 
     /** Ask the player for something (src/platform.rs). */
     private static native void command(int what, long ms);
@@ -96,11 +104,14 @@ public class PlaybackService extends Service {
 
     private MediaSession session;
     private AudioManager audio;
+    private NotificationManager notifications;
     private AudioFocusRequest focusRequest;
     private boolean hasFocus;
     /** Paused by a call or the like: go on when it is over. */
     private boolean resumeLater;
     private boolean noisyRegistered;
+    private boolean foregrounded;
+    private boolean stopping;
     private PowerManager.WakeLock wakeLock;
     /** Keeps the Wi-Fi awake with the screen off. */
     private WifiManager.WifiLock wifi;
@@ -128,7 +139,7 @@ public class PlaybackService extends Service {
         s.away = away;
         s.volume = volume;
         state = s;
-        if (service != null) {
+        if (service != null && !service.stopping) {
             service.apply();
         } else if (open) {
             try {
@@ -145,17 +156,28 @@ public class PlaybackService extends Service {
         super.onCreate();
         service = this;
         audio = getSystemService(AudioManager.class);
-        wakeLock = getSystemService(PowerManager.class)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "smp:playback");
-        wakeLock.setReferenceCounted(false);
-        wifi = getApplicationContext().getSystemService(WifiManager.class)
-                .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "smp:online");
-        wifi.setReferenceCounted(false);
+        notifications = getSystemService(NotificationManager.class);
+        PowerManager power = getSystemService(PowerManager.class);
+        if (power != null) {
+            wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "smp:playback");
+            wakeLock.setReferenceCounted(false);
+        }
+        WifiManager wifiManager = getApplicationContext().getSystemService(WifiManager.class);
+        if (wifiManager != null) {
+            @SuppressWarnings("deprecation")
+            int mode = Build.VERSION.SDK_INT >= 29
+                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+            wifi = wifiManager.createWifiLock(mode, "smp:online");
+            wifi.setReferenceCounted(false);
+        }
 
         NotificationChannel channel = new NotificationChannel(
                 CHANNEL, getString(R.string.playback), NotificationManager.IMPORTANCE_LOW);
         channel.setShowBadge(false);
-        getSystemService(NotificationManager.class).createNotificationChannel(channel);
+        if (notifications != null) {
+            notifications.createNotificationChannel(channel);
+        }
 
         focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(new AudioAttributes.Builder()
@@ -239,11 +261,14 @@ public class PlaybackService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int id) {
+        stopping = false;
         String action = intent == null ? null : intent.getAction();
-        if (action == null) {
-            // Android insists on this after startForegroundService, even
-            // when the video was closed again in the meantime.
+        // Android insists on startForeground after startForegroundService, even
+        // when an action intent arrives or the video was closed in the meantime.
+        if (!foregrounded) {
             foreground();
+        }
+        if (action == null) {
             apply();
         } else {
             asked(action);
@@ -265,6 +290,8 @@ public class PlaybackService extends Service {
 
     private void apply() {
         if (!state.open) {
+            stopping = true;
+            foregrounded = false;
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return;
@@ -277,27 +304,40 @@ public class PlaybackService extends Service {
             takeFocus();
         } else if (hasFocus && !resumeLater) {
             // Others may play again.
-            audio.abandonAudioFocusRequest(focusRequest);
+            if (audio != null) {
+                audio.abandonAudioFocusRequest(focusRequest);
+            }
             hasFocus = false;
         }
         if (state.heard() != noisyRegistered) {
             if (state.heard()) {
-                registerReceiver(noisy, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+                IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+                if (Build.VERSION.SDK_INT >= 33) {
+                    registerReceiver(noisy, filter, Context.RECEIVER_NOT_EXPORTED);
+                } else {
+                    registerReceiver(noisy, filter);
+                }
             } else {
                 unregisterReceiver(noisy);
             }
             noisyRegistered = state.heard();
         }
         // (The TV gets the file from this phone.)
-        if (state.playing || away) {
-            wakeLock.acquire();
-        } else {
-            wakeLock.release();
+        if (wakeLock != null) {
+            if (state.playing || away) {
+                wakeLock.acquire(WAKE_TIMEOUT_MS);
+            } else if (wakeLock.isHeld()) {
+                wakeLock.release();
+            }
         }
-        if ((state.playing && state.online) || away) {
-            wifi.acquire();
-        } else {
-            wifi.release();
+        if (wifi != null) {
+            if ((state.playing && state.online) || away) {
+                if (!wifi.isHeld()) {
+                    wifi.acquire();
+                }
+            } else if (wifi.isHeld()) {
+                wifi.release();
+            }
         }
 
         session.setMetadata(new MediaMetadata.Builder()
@@ -307,7 +347,7 @@ public class PlaybackService extends Service {
                 .build());
         tellVolume();
         tellSession();
-        if (!looks().equals(shown)) {
+        if (!foregrounded || !looks().equals(shown)) {
             foreground();
         }
     }
@@ -379,7 +419,7 @@ public class PlaybackService extends Service {
 
     private void takeFocus() {
         resumeLater = false;
-        if (hasFocus) {
+        if (hasFocus || audio == null) {
             return;
         }
         hasFocus = audio.requestAudioFocus(focusRequest)
@@ -465,11 +505,17 @@ public class PlaybackService extends Service {
                     .addAction(close)
                     .setStyle(style.setShowActionsInCompactView(0, 1, 2));
         }
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION, n.build(),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-        } else {
-            startForeground(NOTIFICATION, n.build());
+        Notification notification = n.build();
+        if (!foregrounded) {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIFICATION, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } else {
+                startForeground(NOTIFICATION, notification);
+            }
+            foregrounded = true;
+        } else if (notifications != null) {
+            notifications.notify(NOTIFICATION, notification);
         }
     }
 
@@ -479,9 +525,12 @@ public class PlaybackService extends Service {
     }
 
     private PendingIntent intentFor(String action) {
-        return PendingIntent.getService(this, 0,
-                new Intent(this, PlaybackService.class).setAction(action),
-                PendingIntent.FLAG_IMMUTABLE);
+        Intent intent = new Intent(this, PlaybackService.class).setAction(action);
+        if (Build.VERSION.SDK_INT >= 26) {
+            return PendingIntent.getForegroundService(
+                    this, 0, intent, PendingIntent.FLAG_IMMUTABLE);
+        }
+        return PendingIntent.getService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE);
     }
 
     private PendingIntent openApp() {
@@ -495,6 +544,8 @@ public class PlaybackService extends Service {
         if (state.open) {
             command(STOP, 0);
         }
+        stopping = true;
+        foregrounded = false;
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
@@ -502,12 +553,21 @@ public class PlaybackService extends Service {
     @Override
     public void onDestroy() {
         service = null;
+        stopping = true;
+        foregrounded = false;
         if (noisyRegistered) {
             unregisterReceiver(noisy);
+            noisyRegistered = false;
         }
-        audio.abandonAudioFocusRequest(focusRequest);
-        wakeLock.release();
-        wifi.release();
+        if (audio != null) {
+            audio.abandonAudioFocusRequest(focusRequest);
+        }
+        if (wakeLock != null && wakeLock.isHeld()) {
+            wakeLock.release();
+        }
+        if (wifi != null && wifi.isHeld()) {
+            wifi.release();
+        }
         session.release();
         super.onDestroy();
         // A video opened while this one was going away.

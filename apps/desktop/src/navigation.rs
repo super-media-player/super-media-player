@@ -14,7 +14,7 @@
 //! (`target`), as long as the picture is still on that frame.
 
 use std::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use player_core::Player;
@@ -200,9 +200,18 @@ struct Nav {
     snippet: Cell<u64>,
     /// The step labels were made for this step size.
     labels_for: Cell<f64>,
+    /// 30 Hz UI update timer; stopped whenever navigation is off.
+    tick: slint::Timer,
+}
+
+thread_local! {
+    static NAV: RefCell<Option<Rc<Nav>>> = const { RefCell::new(None) };
 }
 
 impl Nav {
+    fn cancel_snippet(&self) {
+        self.snippet.set(self.snippet.get().wrapping_add(1));
+    }
     fn paused(&self) -> bool {
         self.player.get_string("pause").as_deref() != Some("no")
     }
@@ -240,6 +249,7 @@ impl Nav {
     }
 
     fn seek_exact(&self, to: f64) {
+        self.cancel_snippet();
         let to = match self.player.get_double("duration") {
             Some(d) if d > 0.0 => to.clamp(0.0, d),
             _ => to.max(0.0),
@@ -264,7 +274,7 @@ impl Nav {
 
     /// Play a moment from the step's time, then go back there.
     fn play_snippet(self: &Rc<Self>) {
-        let n = self.snippet.get() + 1;
+        let n = self.snippet.get().wrapping_add(1);
         self.snippet.set(n);
         let _ = self.player.set_pause(false);
         let me = Rc::downgrade(self);
@@ -295,6 +305,7 @@ impl Nav {
     }
 
     fn frame(&self, forward: bool) {
+        self.cancel_snippet();
         self.stop_motion();
         self.target.set(None);
         let cmd = if forward {
@@ -325,6 +336,7 @@ impl Nav {
     // ---- jog wheel ----
 
     fn jog(self: &Rc<Self>, degrees: f64) {
+        self.cancel_snippet();
         let turn = self.settings.borrow().nav_turn;
         let secs = degrees / 360.0 * turn;
         let now = Instant::now();
@@ -377,6 +389,7 @@ impl Nav {
     // ---- shuttle ----
 
     fn set_shuttle(self: &Rc<Self>, rate: f64) {
+        self.cancel_snippet();
         self.hold();
         let was = self.shuttle.replace(rate);
         if rate > 0.0 {
@@ -432,6 +445,7 @@ impl Nav {
 
     /// J / K / L: each press of J or L goes faster that way; K stops.
     fn shuttle_key(self: &Rc<Self>, dir: f64) {
+        self.cancel_snippet();
         let r = self.shuttle.get();
         if dir == 0.0 {
             if r != 0.0 {
@@ -451,6 +465,7 @@ impl Nav {
 
     /// Stop the wheel and the shuttle (before a step, say).
     fn stop_motion(&self) {
+        self.cancel_snippet();
         if self.shuttle.get() != 0.0 {
             self.stop_shuttle(false);
         }
@@ -479,6 +494,7 @@ impl Nav {
     }
 
     fn turn_off(&self) {
+        self.cancel_snippet();
         self.stop_motion();
         self.jog_end();
         let (speed, pitch) = self.before.get();
@@ -518,7 +534,9 @@ impl Nav {
     fn act(self: &Rc<Self>, id: &str, v: f64) {
         let Some(ui) = self.ui.upgrade() else { return };
         match id {
+            "sync" => self.sync(),
             "pause" => {
+                self.cancel_snippet();
                 if self.shuttle.get() != 0.0 {
                     self.stop_shuttle(false);
                 } else {
@@ -749,6 +767,7 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Setting
         jog_idle: slint::Timer::default(),
         snippet: Cell::new(0),
         labels_for: Cell::new(step_ms),
+        tick: slint::Timer::default(),
     });
 
     let n = nav.clone();
@@ -779,67 +798,138 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Setting
         });
     }
 
-    // Follow the tool's checkbox, and keep the panel current (~30 times a
-    // second while it is on, so the wheel turns smoothly).
-    let weak = ui.as_weak();
-    let nav_tick: Weak<Nav> = Rc::downgrade(&nav);
-    let timer = slint::Timer::default();
-    timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(33),
-        move || {
-            let (Some(ui), Some(nav)) = (weak.upgrade(), nav_tick.upgrade()) else {
-                return;
+    nav.sync();
+    NAV.with_borrow_mut(|slot| *slot = Some(nav));
+}
+
+impl Nav {
+    /// Update window visibility and start/stop the 30 Hz timer when navigation
+    /// is turned on or off (or docked/undocked).
+    fn sync(self: &Rc<Self>) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let on = ui.get_s_nav_enabled();
+        if on != self.enabled.replace(on) {
+            if on {
+                self.turn_on();
+            } else {
+                self.turn_off();
+            }
+        }
+        self.sync_window(&ui, on);
+        if on {
+            if !self.tick.running() {
+                let me = Rc::downgrade(self);
+                self.tick.start(
+                    slint::TimerMode::Repeated,
+                    Duration::from_millis(33),
+                    move || {
+                        if let Some(me) = me.upgrade() {
+                            me.poll();
+                        }
+                    },
+                );
+            }
+            self.poll();
+        } else {
+            self.tick.stop();
+        }
+    }
+
+    fn sync_window(&self, ui: &AppWindow, on: bool) {
+        let player_view = self.settings.borrow().view_mode == "player";
+        let in_window = on && (!ui.get_s_nav_docked() || !player_view);
+        if let Some(w) = &self.window {
+            // Colours changed while it shows (the Looks panel).
+            if w.window().is_visible() && self.colours.get() != crate::skins::changes() {
+                self.colours.set(crate::skins::changes());
+                copy_theme(ui, w);
+            }
+            if in_window && !w.window().is_visible() {
+                self.colours.set(crate::skins::changes());
+                copy_theme(ui, w);
+                place_nav_window(ui, w);
+                let _ = w.show();
+            } else if !in_window && w.window().is_visible() {
+                let _ = w.hide();
+            }
+            w.set_can_dock(player_view);
+        }
+    }
+
+    fn poll(self: &Rc<Self>) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        if !ui.get_s_nav_enabled() {
+            self.sync();
+            return;
+        }
+        self.sync_window(&ui, true);
+        let step_ms = self.settings.borrow().nav_step_ms;
+        if self.labels_for.replace(step_ms) != step_ms {
+            ui.set_nav_step_labels(step_labels(step_ms));
+            if let Some(w) = &self.window {
+                w.set_step_labels(step_labels(step_ms));
+            }
+        }
+        let state = self.state(&ui);
+        if let Some(w) = self.window.as_ref().filter(|w| w.window().is_visible()) {
+            w.set_state(state.clone());
+        }
+        ui.set_nav_state(state);
+    }
+}
+
+/// Place the detached navigation window beside the player, clamping inside the
+/// current monitor so it never lands off-screen when the player is maximized
+/// or near the right edge.
+fn place_nav_window(ui: &AppWindow, w: &NavWindow) {
+    use slint::winit_030::WinitWindowAccessor;
+    let scale = ui.window().scale_factor().max(0.1);
+    let pos = ui.window().position().to_logical(scale);
+    let size = ui.window().size().to_logical(scale);
+    let nav_size = w.window().size().to_logical(scale);
+    let nav_w = if nav_size.width > 1.0 {
+        nav_size.width
+    } else {
+        360.0
+    };
+    let nav_h = if nav_size.height > 1.0 {
+        nav_size.height
+    } else {
+        420.0
+    };
+    let mut x = pos.x + size.width + 8.0;
+    let mut y = pos.y;
+    let monitor = ui
+        .window()
+        .with_winit_window(|win| {
+            win.current_monitor().map(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                (
+                    mp.x as f32 / scale,
+                    mp.y as f32 / scale,
+                    ms.width as f32 / scale,
+                    ms.height as f32 / scale,
+                )
+            })
+        })
+        .flatten();
+    if let Some((mx, my, mw, mh)) = monitor {
+        if x + nav_w > mx + mw {
+            let left_x = pos.x - nav_w - 8.0;
+            x = if left_x >= mx {
+                left_x
+            } else {
+                (mx + mw - nav_w - 16.0).max(mx)
             };
-            let on = ui.get_s_nav_enabled();
-            if on != nav.enabled.replace(on) {
-                if on {
-                    nav.turn_on();
-                } else {
-                    nav.turn_off();
-                }
-            }
-            let player_view = nav.settings.borrow().view_mode == "player";
-            let in_window = on && (!ui.get_s_nav_docked() || !player_view);
-            if let Some(w) = &nav.window {
-                // Colours changed while it shows (the Looks panel).
-                if w.window().is_visible() && nav.colours.get() != crate::skins::changes() {
-                    nav.colours.set(crate::skins::changes());
-                    copy_theme(&ui, w);
-                }
-                if in_window && !w.window().is_visible() {
-                    nav.colours.set(crate::skins::changes());
-                    copy_theme(&ui, w);
-                    // Beside the player, where the window system lets us place it.
-                    let scale = ui.window().scale_factor();
-                    let pos = ui.window().position().to_logical(scale);
-                    let size = ui.window().size().to_logical(scale);
-                    w.window()
-                        .set_position(slint::LogicalPosition::new(pos.x + size.width + 8.0, pos.y));
-                    let _ = w.show();
-                } else if !in_window && w.window().is_visible() {
-                    let _ = w.hide();
-                }
-                w.set_can_dock(player_view);
-            }
-            if !on {
-                return;
-            }
-            let step_ms = nav.settings.borrow().nav_step_ms;
-            if nav.labels_for.replace(step_ms) != step_ms {
-                ui.set_nav_step_labels(step_labels(step_ms));
-                if let Some(w) = &nav.window {
-                    w.set_step_labels(step_labels(step_ms));
-                }
-            }
-            let state = nav.state(&ui);
-            if let Some(w) = nav.window.as_ref().filter(|w| w.window().is_visible()) {
-                w.set_state(state.clone());
-            }
-            ui.set_nav_state(state);
-        },
-    );
-    std::mem::forget(timer);
+        }
+        x = x.clamp(mx, (mx + mw - nav_w).max(mx));
+        y = y.clamp(my, (my + mh - nav_h).max(my));
+    } else {
+        x = x.max(0.0);
+        y = y.max(0.0);
+    }
+    w.window().set_position(slint::LogicalPosition::new(x, y));
 }
 
 #[cfg(test)]
