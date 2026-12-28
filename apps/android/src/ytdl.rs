@@ -134,11 +134,15 @@ pub fn set_up(
         return None;
     }
     let home = data.join("python");
+    let tmp = data.join("tmp");
+    if let Err(e) = std::fs::create_dir_all(&tmp) {
+        log::warn!("yt-dlp tmpdir: {e}");
+    }
     let mut environment = vec![
         ("PYTHONHOME", home.as_path()),
         ("LD_LIBRARY_PATH", libraries.as_path()),
         ("HOME", data),
-        ("TMPDIR", data),
+        ("TMPDIR", tmp.as_path()),
     ];
     let yt_dlp = home.join("yt-dlp");
     environment.push(("SMP_YTDLP", yt_dlp.as_path()));

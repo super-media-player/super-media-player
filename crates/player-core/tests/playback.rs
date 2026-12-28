@@ -381,3 +381,57 @@ fn playlist_with_titles() {
     assert_eq!(titles(&player).len(), 6);
     assert_eq!(titles(&player)[5], later);
 }
+
+#[test]
+fn load_with_quotes_special_option_values() {
+    let (Some(tone), Some((player, rx))) = (audio_fixture(), start()) else {
+        return;
+    };
+    let tricky = "Title, pause=yes, 100% \"quoted\"";
+    player
+        .load_with(path_str(&tone), &[("force-media-title", tricky)])
+        .unwrap();
+    wait_for(&rx, "file-loaded", |e| matches!(e, PlayerEvent::FileLoaded));
+    assert_eq!(player.get_string("media-title").as_deref(), Some(tricky));
+    // Verify the injected ", pause=yes" inside the value was NOT interpreted as an option.
+    assert_eq!(player.get_string("pause").as_deref(), Some("no"));
+}
+
+#[test]
+fn add_protocol_reclaims_closure_on_drop_and_error() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let Some((player, _rx)) = start() else { return };
+
+    let dropped_ok = Arc::new(AtomicBool::new(false));
+    let guard_ok = DropFlag(dropped_ok.clone());
+    player
+        .add_protocol("smptest", move |_| {
+            let _ = &guard_ok;
+            None
+        })
+        .unwrap();
+    assert!(!dropped_ok.load(Ordering::SeqCst));
+
+    // Registering the same protocol a second time fails and must reclaim the closure immediately.
+    let dropped_err = Arc::new(AtomicBool::new(false));
+    let guard_err = DropFlag(dropped_err.clone());
+    let res = player.add_protocol("smptest", move |_| {
+        let _ = &guard_err;
+        None
+    });
+    assert!(res.is_err());
+    assert!(dropped_err.load(Ordering::SeqCst));
+
+    // Dropping the Player must reclaim the registered closure after mpv shuts down.
+    drop(player);
+    assert!(dropped_ok.load(Ordering::SeqCst));
+}

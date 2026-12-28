@@ -113,8 +113,10 @@ if old:
 EOF
 
 echo
+audit_status=0
 if cargo audit --version >/dev/null 2>&1; then
-    cargo audit || true
+    cargo audit || audit_status=$?
 else
     echo "cargo-audit is not installed (cargo install cargo-audit): advisories not checked."
 fi
+exit "$audit_status"

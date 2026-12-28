@@ -276,11 +276,22 @@ impl Show {
 }
 
 fn cache_file(query: &str) -> Option<PathBuf> {
-    let key: String = query
+    let mut key: String = query
         .to_lowercase()
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
+    if key.len() > 64 || key.is_empty() {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(query.to_lowercase().as_bytes());
+        let hex: String = hash[..12].iter().map(|b| format!("{b:02x}")).collect();
+        let prefix: String = key.chars().take(32).collect();
+        key = if prefix.is_empty() {
+            hex
+        } else {
+            format!("{prefix}_{hex}")
+        };
+    }
     crate::settings::cache_dir().map(|d| d.join("tvmaze").join(format!("{key}.json")))
 }
 
@@ -331,8 +342,7 @@ pub fn lookup(name: &str) -> Result<Option<Show>, String> {
     let json: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("TVmaze: {e}"))?;
     if let Some(f) = &cached {
-        let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new(".")));
-        let _ = std::fs::write(f, &body);
+        let _ = crate::process::atomic_write(f, body.as_bytes(), false);
     }
     Ok(parse_show(&json))
 }
@@ -367,7 +377,7 @@ fn parse_show(v: &serde_json::Value) -> Option<Show> {
 
 /// A file or folder name: no slashes or characters some systems refuse.
 pub fn safe_name(s: &str) -> String {
-    let clean: String = s
+    let spaced: String = s
         .chars()
         .map(|c| {
             if c == '/' || c == '\\' || c.is_control() || ":*?\"<>|".contains(c) {
@@ -378,8 +388,8 @@ pub fn safe_name(s: &str) -> String {
         })
         .take(150)
         .collect();
-    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    let clean = clean.trim_start_matches('.').trim().to_owned();
+    let collapsed = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = crate::process::sanitize_filename(&collapsed);
     if clean.is_empty() {
         "Disc".into()
     } else {
@@ -413,7 +423,11 @@ pub struct Plan {
 
 /// The first episode on disc `disc` of a season, when each disc holds `per_disc`.
 pub fn first_episode(disc: Option<u32>, per_disc: usize) -> u32 {
-    disc.unwrap_or(1).saturating_sub(1) * per_disc as u32 + 1
+    let per = u32::try_from(per_disc).unwrap_or(u32::MAX);
+    disc.unwrap_or(1)
+        .saturating_sub(1)
+        .saturating_mul(per)
+        .saturating_add(1)
 }
 
 impl Plan {
@@ -471,11 +485,19 @@ impl Plan {
             .as_ref()
             .map(|s| s.season(self.season).into_iter().cloned().collect())
             .unwrap_or_default();
+        let selected_film_count = if !self.series {
+            self.items.iter().filter(|i| i.rip).count()
+        } else {
+            0
+        };
+        let mut film_idx = 0usize;
         let mut extra = 0;
         for item in &mut self.items {
             item.episode = None;
             if let Some(pos) = episodes.iter().position(|&id| id == item.title.id) {
-                let number = self.first + pos as u32;
+                let number = self
+                    .first
+                    .saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
                 let ep_name = season_eps
                     .iter()
                     .find(|e| e.number == number)
@@ -492,7 +514,12 @@ impl Plan {
                     None => format!("{name} - S{:02}E{:02}.mkv", self.season, number),
                 };
             } else if !self.series && item.rip {
-                item.file = format!("{name}.mkv");
+                film_idx += 1;
+                item.file = if selected_film_count > 1 {
+                    format!("{name} - Title {film_idx:02}.mkv")
+                } else {
+                    format!("{name}.mkv")
+                };
             } else {
                 extra += 1;
                 item.file = if self.series {
@@ -555,7 +582,7 @@ impl Plan {
 
 /// The user's Videos folder (XDG), else ~/Videos.
 pub fn videos_dir() -> PathBuf {
-    crate::clip::user_dir("XDG_VIDEOS_DIR", "Videos")
+    crate::process::videos_dir().unwrap_or_else(|| PathBuf::from("Videos"))
 }
 
 #[cfg(test)]

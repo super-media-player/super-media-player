@@ -246,7 +246,15 @@ fn slide(a: &[f64], b: &[f64], max: usize) -> Option<Peak> {
     if norm < 1e-9 {
         return None;
     }
-    let n = (a.len().max(b.len()) + max + 1).next_power_of_two();
+    let n = a
+        .len()
+        .max(b.len())
+        .checked_add(max)?
+        .checked_add(1)?
+        .checked_next_power_of_two()?;
+    if n > (1usize << 24) {
+        return None;
+    }
     let pad = |x: &[f64]| {
         let mut v = vec![0.0; n];
         v[..x.len()].copy_from_slice(x);
@@ -310,8 +318,18 @@ pub fn fit(sound: &[f64], cues: &[Cue], cancel: &AtomicBool) -> Option<Fit> {
         ntsc / pal,
         film / pal,
     ];
-    let last = cues.iter().map(|c| c.end).fold(0.0, f64::max);
-    let length = |ratio: f64| sound.len().max((last * ratio * FPS) as usize + 1);
+    let max_last = sound.len() as f64 / FPS + MAX_SHIFT;
+    let last = cues
+        .iter()
+        .filter(|c| c.end.is_finite())
+        .map(|c| c.end)
+        .fold(0.0, f64::max)
+        .min(max_last);
+    let max_len = sound.len().saturating_add((MAX_SHIFT * FPS * 2.0) as usize);
+    let length = |ratio: f64| {
+        let target = (last * ratio * FPS).clamp(0.0, max_len as f64) as usize;
+        sound.len().max(target.saturating_add(1))
+    };
     let mut best: Option<(Peak, f64)> = None;
     for ratio in ratios {
         if cancel.load(Ordering::Relaxed) {
@@ -359,7 +377,12 @@ fn cuts(sound: &[f64], cues: &[Cue], ratio: f64, base: f64) -> Vec<(f64, f64)> {
             end: c.end * ratio,
         })
         .collect();
-    let last = scaled.iter().map(|c| c.start).fold(0.0, f64::max);
+    let last = scaled
+        .iter()
+        .filter(|c| c.start.is_finite())
+        .map(|c| c.start)
+        .fold(0.0, f64::max)
+        .min(sound.len() as f64 / FPS + MAX_SHIFT);
     // Each part's own best place, where it is clear.
     let mut found: Vec<(f64, f64)> = Vec::new();
     let margin = PART_SHIFT * FPS;
@@ -702,12 +725,7 @@ pub fn replace(file: &Path, new: &[u8], backup: bool) -> std::io::Result<()> {
         }
     }
     // All or nothing: a full disk must not leave half a file.
-    let part = file.with_extension("sync-part");
-    std::fs::write(&part, new)
-        .and_then(|()| std::fs::rename(&part, file))
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&part);
-        })
+    crate::process::atomic_write(file, new, false)
 }
 
 #[cfg(test)]

@@ -10,11 +10,12 @@
 //! which the player browses and plays like any folder.
 
 use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use casting::net::{AGENT, get_text, join_url, ssdp, xml_escape};
+use casting::net::{AGENT, get_text, join_url, ssdp_peers, validate_lan_url, xml_escape};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Server {
@@ -44,15 +45,15 @@ pub enum Entry {
 /// Media servers that answer within `wait`.
 pub fn discover(wait: Duration) -> Vec<Server> {
     let mut locations = Vec::new();
-    ssdp(
+    ssdp_peers(
         "urn:schemas-upnp-org:device:MediaServer:1",
         wait,
         None,
-        |loc| locations.push(loc),
+        |loc, peer| locations.push((loc, peer)),
     );
     let mut out: Vec<Server> = Vec::new();
-    for loc in locations {
-        match describe(&loc) {
+    for (loc, peer) in locations {
+        match describe(&loc, peer) {
             Ok(s) if !out.iter().any(|o| o.control == s.control) => out.push(s),
             Ok(_) => {}
             Err(e) => log::info!("DLNA {loc}: {e}"),
@@ -61,12 +62,31 @@ pub fn discover(wait: Duration) -> Vec<Server> {
     out
 }
 
-fn describe(location: &str) -> Result<Server, String> {
-    let xml = get_text(location)?;
-    parse_description(&xml, location).ok_or_else(|| "no ContentDirectory service".into())
+fn describe(location: &str, peer: IpAddr) -> Result<Server, String> {
+    let valid_loc = validate_lan_url(location, Some(peer))
+        .ok_or_else(|| "rejected non-LAN server address".to_owned())?;
+    let xml = get_text(&valid_loc)?;
+    let server =
+        parse_description(&xml, &valid_loc).ok_or_else(|| "no ContentDirectory service".to_owned())?;
+    if validate_lan_url(&server.control, Some(peer)).is_none() {
+        return Err("rejected non-LAN ContentDirectory URL".into());
+    }
+    Ok(server)
+}
+
+fn url_host_ip(url: &str) -> Option<IpAddr> {
+    let uri = ureq::http::Uri::try_from(url).ok()?;
+    let host = uri.authority()?.host();
+    let ip_str = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    ip_str.parse().ok()
 }
 
 pub fn parse_description(xml: &str, location: &str) -> Option<Server> {
+    let loc_ip = url_host_ip(location);
+    let valid_loc = validate_lan_url(location, loc_ip)?;
     let doc = roxmltree::Document::parse(xml).ok()?;
     let text = |n: roxmltree::Node, name: &str| {
         n.descendants()
@@ -75,9 +95,10 @@ pub fn parse_description(xml: &str, location: &str) -> Option<Server> {
             .map(|t| t.trim().to_owned())
     };
     let root = doc.root_element();
-    let base = text(root, "URLBase")
-        .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| location.to_owned());
+    let base = match text(root, "URLBase").filter(|b| !b.is_empty()) {
+        Some(b) => validate_lan_url(&b, loc_ip)?,
+        None => valid_loc,
+    };
     let name = text(root, "friendlyName").unwrap_or_else(|| "Media server".into());
     let service = root.descendants().find(|n| {
         n.has_tag_name("service")
@@ -87,14 +108,15 @@ pub fn parse_description(xml: &str, location: &str) -> Option<Server> {
             })
     })?;
     let control = text(service, "controlURL")?;
-    Some(Server {
-        name,
-        control: join_url(&base, &control),
-    })
+    let joined = join_url(&base, &control);
+    let control = validate_lan_url(&joined, loc_ip)?;
+    Some(Server { name, control })
 }
 
 /// The children of folder `id` ("0" is the top).
 pub fn browse(control: &str, id: &str) -> Result<Vec<Entry>, String> {
+    let control =
+        validate_lan_url(control, None).ok_or_else(|| "invalid media server address".to_owned())?;
     let mut out = Vec::new();
     let mut start = 0u32;
     loop {
@@ -107,7 +129,7 @@ pub fn browse(control: &str, id: &str) -> Result<Vec<Entry>, String> {
              </u:Browse></s:Body></s:Envelope>",
             xml_escape(id)
         );
-        let mut resp = ureq::post(control)
+        let mut resp = ureq::post(&control)
             .header("User-Agent", AGENT)
             .header("Content-Type", "text/xml; charset=\"utf-8\"")
             .header(
@@ -115,29 +137,33 @@ pub fn browse(control: &str, id: &str) -> Result<Vec<Entry>, String> {
                 "\"urn:schemas-upnp-org:service:ContentDirectory:1#Browse\"",
             )
             .config()
+            .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(15)))
             .build()
             .send(body.as_bytes())
             .map_err(|e| format!("The media server didn't answer ({e})"))?;
+        if !resp.status().is_success() {
+            return Err(format!("The media server answered HTTP {}", resp.status()));
+        }
         let xml = resp
             .body_mut()
             .with_config()
             .limit(32 * 1024 * 1024)
             .read_to_string()
             .map_err(|e| e.to_string())?;
-        let (page, total) = parse_browse(&xml)?;
-        let got = page.len() as u32;
+        let (page, returned, total) = parse_browse(&xml)?;
         out.extend(page);
-        start += got;
-        if got == 0 || start >= total || start > 20_000 {
+        start = start.saturating_add(returned);
+        if returned == 0 || start >= total || start > 20_000 {
             break;
         }
     }
     Ok(out)
 }
 
-/// A Browse answer: the entries, and how many there are in all.
-pub fn parse_browse(xml: &str) -> Result<(Vec<Entry>, u32), String> {
+/// A Browse answer: the entries, how many items the server returned in this
+/// page (`NumberReturned`), and how many there are in all (`TotalMatches`).
+pub fn parse_browse(xml: &str) -> Result<(Vec<Entry>, u32, u32), String> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|e| format!("The media server's answer isn't valid ({e})"))?;
     let field = |name: &str| {
@@ -146,13 +172,66 @@ pub fn parse_browse(xml: &str) -> Result<(Vec<Entry>, u32), String> {
             .and_then(|n| n.text())
     };
     let didl = field("Result").unwrap_or("");
+    let returned = field("NumberReturned").and_then(|t| t.trim().parse().ok());
     let total = field("TotalMatches")
         .and_then(|t| t.trim().parse().ok())
         .unwrap_or(0);
     if didl.trim().is_empty() {
-        return Ok((Vec::new(), total));
+        return Ok((Vec::new(), returned.unwrap_or(0), total));
     }
-    Ok((parse_didl(didl)?, total))
+    let entries = parse_didl(didl)?;
+    let returned = returned.unwrap_or(entries.len() as u32);
+    Ok((entries, returned, total))
+}
+
+fn is_safe_media_url(raw: &str) -> bool {
+    let url = raw.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return false;
+    }
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Ok(uri) = ureq::http::Uri::try_from(url) else {
+        return false;
+    };
+    let Some(auth) = uri.authority() else {
+        return false;
+    };
+    if auth.as_str().contains('@') {
+        return false;
+    }
+    let host = auth.host();
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    let ip_str = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = ip_str.parse::<IpAddr>() {
+        let bad_v4 = |v4: Ipv4Addr| {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4 == Ipv4Addr::new(169, 254, 169, 254)
+        };
+        match ip {
+            IpAddr::V4(v4) if bad_v4(v4) => return false,
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    if bad_v4(v4) {
+                        return false;
+                    }
+                } else if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 pub fn parse_didl(didl: &str) -> Result<Vec<Entry>, String> {
@@ -185,7 +264,7 @@ pub fn parse_didl(didl: &str) -> Result<Vec<Entry>, String> {
                     .find(|r| {
                         r.attribute("protocolInfo")
                             .is_none_or(|p| p.starts_with("http-get"))
-                            && r.text().is_some_and(|t| t.trim().starts_with("http"))
+                            && r.text().is_some_and(is_safe_media_url)
                     })
                 else {
                     continue;
@@ -234,6 +313,7 @@ pub fn is_share(uri: &str) -> bool {
 /// every share then fails with "Operation not supported".
 fn gio() -> Command {
     let mut c = crate::process::command("gio");
+    c.env("LC_ALL", "C");
     if std::env::var_os("SNAP").is_some()
         || std::env::var("GIO_MODULE_DIR").is_ok_and(|d| d.contains("/snap/"))
     {
@@ -245,11 +325,17 @@ fn gio() -> Command {
 /// Mount `uri` (answering gio's prompts with `user` / `password`), then
 /// return the local folder gvfs shows it as.
 pub fn mount(uri: &str, user: &str, password: &str) -> Result<PathBuf, String> {
+    if uri.contains(['\r', '\n', '\0']) {
+        return Err("Invalid share address".into());
+    }
+    if user.contains(['\r', '\n']) || password.contains(['\r', '\n']) {
+        return Err("User name and password cannot contain line breaks".into());
+    }
     if let Some(p) = local_path(uri) {
         return Ok(p);
     }
     let mut child = gio()
-        .args(["mount", uri])
+        .args(["mount", "--", uri])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -257,20 +343,43 @@ pub fn mount(uri: &str, user: &str, password: &str) -> Result<PathBuf, String> {
         .map_err(|e| format!("Couldn't run gio (GNOME's gvfs tools) to connect: {e}"))?;
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take().ok_or("no gio output")?;
+    let stderr = child.stderr.take();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(e) = stderr {
+            let _ = e.take(64 * 1024).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
     let (user, password) = (user.to_owned(), password.to_owned());
     // Read gio's prompts as they come and answer each one.
     let reader = std::thread::spawn(move || {
-        let mut seen = String::new();
+        let mut raw = Vec::new();
         let mut asked_password = 0;
+        let mut trust_prompt: Option<String> = None;
         let mut b = [0u8; 256];
         while let Ok(n) = stdout.read(&mut b) {
             if n == 0 {
                 break;
             }
-            seen.push_str(&String::from_utf8_lossy(&b[..n]));
+            if raw.len() < 64 * 1024 {
+                let take = (64 * 1024 - raw.len()).min(n);
+                raw.extend_from_slice(&b[..take]);
+            }
+            let seen = String::from_utf8_lossy(&raw);
             let last = seen.rsplit('\n').next().unwrap_or("").to_lowercase();
             if !last.trim_end().ends_with(':') {
                 continue;
+            }
+            if last.contains("choice")
+                || last.contains("log in anyway")
+                || last.contains("identity")
+                || last.contains("certificate")
+                || last.contains("fingerprint")
+            {
+                // Never auto-trust unknown SSH host keys or TLS certificates.
+                trust_prompt = Some(seen.trim().to_owned());
+                break;
             }
             let answer = if last.contains("password") {
                 asked_password += 1;
@@ -283,20 +392,16 @@ pub fn mount(uri: &str, user: &str, password: &str) -> Result<PathBuf, String> {
                 user.clone()
             } else if last.contains("domain") {
                 String::new()
-            } else if last.contains("choice") || last.contains("log in anyway") {
-                // An SFTP server seen for the first time: like "Log In
-                // Anyway" in the Files app.
-                "1".into()
             } else {
                 continue;
             };
             if let Some(s) = stdin.as_mut() {
                 let _ = writeln!(s, "{answer}");
             }
-            seen.clear();
+            raw.clear();
         }
         drop(stdin);
-        seen
+        (String::from_utf8_lossy(&raw).into_owned(), trust_prompt)
     });
     let deadline = Instant::now() + Duration::from_secs(45);
     let status = loop {
@@ -305,14 +410,17 @@ pub fn mount(uri: &str, user: &str, password: &str) -> Result<PathBuf, String> {
         }
         if Instant::now() > deadline {
             let _ = child.kill();
+            let _ = child.wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let out = reader.join().unwrap_or_default();
-    let mut err = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut err);
+    let (out, trust_prompt) = reader.join().unwrap_or_default();
+    let err = stderr_reader.join().unwrap_or_default();
+    if let Some(prompt) = trust_prompt {
+        return Err(format!(
+            "Couldn't verify the host identity for {uri}. Verify and trust this host first (e.g. in your file manager or SSH) before connecting.\n{prompt}"
+        ));
     }
     match status {
         Some(s) if s.success() => {}
@@ -344,7 +452,7 @@ pub fn mount(uri: &str, user: &str, password: &str) -> Result<PathBuf, String> {
 
 /// The folder gvfs shows a mounted share as.
 pub fn local_path(uri: &str) -> Option<PathBuf> {
-    let out = gio().args(["info", uri]).output().ok()?;
+    let out = gio().args(["info", "--", uri]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -446,8 +554,8 @@ mod tests {
                <u:BrowseResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1"><Result>{escaped}</Result>
                <NumberReturned>3</NumberReturned><TotalMatches>3</TotalMatches></u:BrowseResponse></s:Body></s:Envelope>"#
         );
-        let (entries, total) = parse_browse(&soap).unwrap();
-        assert_eq!(total, 3);
+        let (entries, returned, total) = parse_browse(&soap).unwrap();
+        assert_eq!((returned, total), (3, 3));
         assert_eq!(entries.len(), 2);
         assert_eq!(
             entries[0],

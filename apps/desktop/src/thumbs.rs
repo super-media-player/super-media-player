@@ -182,9 +182,9 @@ impl Hidden {
             return None;
         }
         let shot = self.player.command_ret(&["screenshot-raw", "video"]).ok()?;
-        let w = shot.get("w")?.as_i64()? as usize;
-        let h = shot.get("h")?.as_i64()? as usize;
-        let stride = shot.get("stride")?.as_i64()? as usize;
+        let w = usize::try_from(shot.get("w")?.as_i64()?).ok()?;
+        let h = usize::try_from(shot.get("h")?.as_i64()?).ok()?;
+        let stride = usize::try_from(shot.get("stride")?.as_i64()?).ok()?;
         let data = shot.get("data")?.as_bytes()?;
         if shot.str_field("format").as_deref() != Some("bgr0") || w == 0 || h == 0 {
             return None;
@@ -200,13 +200,21 @@ fn to_rgba(
     h: usize,
     stride: usize,
 ) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
-    if stride < w * 4 || data.len() < stride * (h - 1) + w * 4 {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
         return None;
     }
-    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(w as u32, h as u32);
+    let row_bytes = w.checked_mul(4)?;
+    let last_row_off = h.checked_sub(1)?.checked_mul(stride)?;
+    let needed = last_row_off.checked_add(row_bytes)?;
+    if stride < row_bytes || data.len() < needed {
+        return None;
+    }
+    let mut buf =
+        SharedPixelBuffer::<Rgba8Pixel>::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?);
     let out = buf.make_mut_slice();
     for y in 0..h {
-        let row = &data[y * stride..y * stride + w * 4];
+        let row_start = y.checked_mul(stride)?;
+        let row = &data[row_start..row_start + row_bytes];
         for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
             out[y * w + x] = Rgba8Pixel {
                 r: px[2],

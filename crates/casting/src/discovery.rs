@@ -3,10 +3,13 @@
 //! themselves in an XML file.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use crate::net;
+
+/// Maximum concurrent DLNA description fetches spawned per search.
+const MAX_RENDERER_PROBES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -71,7 +74,10 @@ pub fn search(wait: Duration, found: impl Fn(Device) + Send + Sync) {
 pub fn at_address(text: &str) -> Result<Device, String> {
     let text = text.trim();
     if text.starts_with("http://") {
-        return describe(text);
+        let valid = net::validate_lan_url(text, None)
+            .ok_or_else(|| "That isn't a valid local network link".to_owned())?;
+        let ip = host_of(&valid).map(|a| a.ip());
+        return describe_for(&valid, ip);
     }
     let (host, port) = match text.rsplit_once(':') {
         Some((h, p)) if !h.contains(':') => (
@@ -84,7 +90,7 @@ pub fn at_address(text: &str) -> Result<Device, String> {
         .ok()
         .and_then(|mut a| a.find(SocketAddr::is_ipv4))
         .ok_or("That isn't a valid address")?;
-    if TcpStream::connect_timeout(&addr, Duration::from_millis(2000)).is_ok() {
+    if crate::chromecast::probe(addr) {
         return Ok(Device {
             kind: Kind::Chromecast,
             name: format!("Chromecast at {}", addr.ip()),
@@ -113,14 +119,22 @@ pub fn at_address(text: &str) -> Result<Device, String> {
 
 fn renderers(wait: Duration, only: Option<Ipv4Addr>, found: &(impl Fn(Device) + Sync)) {
     let seen = std::sync::Mutex::new(Vec::<String>::new());
+    let mut spawned = 0usize;
     std::thread::scope(|s| {
-        net::ssdp(
+        net::ssdp_peers(
             "urn:schemas-upnp-org:device:MediaRenderer:1",
             wait,
             only,
-            |loc| {
+            |loc, peer_ip| {
+                if spawned >= MAX_RENDERER_PROBES {
+                    return;
+                }
+                let Some(loc) = net::validate_lan_url(&loc, Some(peer_ip)) else {
+                    return;
+                };
+                spawned += 1;
                 let seen = &seen;
-                s.spawn(move || match describe(&loc) {
+                s.spawn(move || match describe_for(&loc, Some(peer_ip)) {
                     Ok(d) => {
                         let new = seen.lock().is_ok_and(|mut s| {
                             let new = !s.contains(&d.id);
@@ -138,26 +152,54 @@ fn renderers(wait: Duration, only: Option<Ipv4Addr>, found: &(impl Fn(Device) + 
     });
 }
 
-fn describe(location: &str) -> Result<Device, String> {
-    let xml = net::get_text(location)?;
-    parse_renderer(&xml, location)
+fn describe_for(location: &str, expected_ip: Option<IpAddr>) -> Result<Device, String> {
+    let valid = net::validate_lan_url(location, expected_ip)
+        .ok_or_else(|| "invalid renderer location".to_owned())?;
+    let xml = net::get_text(&valid)?;
+    parse_renderer_for(&xml, &valid, expected_ip)
         .ok_or_else(|| "it can't be told to play (no AVTransport service)".into())
 }
 
 /// The host and port of an http link.
 pub fn host_of(url: &str) -> Option<SocketAddr> {
-    let host = url.split_once("://")?.1.split('/').next()?;
-    let with_port = if host.contains(':') {
-        host.to_owned()
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let with_port = if authority.starts_with('[') {
+        if authority.contains("]:") {
+            authority.to_owned()
+        } else {
+            format!("{authority}:80")
+        }
+    } else if authority.contains(':') {
+        authority.to_owned()
     } else {
-        format!("{host}:80")
+        format!("{authority}:80")
     };
+    if let Ok(addr) = with_port.parse::<SocketAddr>() {
+        return Some(addr);
+    }
     std::net::ToSocketAddrs::to_socket_addrs(&with_port)
         .ok()?
         .find(SocketAddr::is_ipv4)
 }
 
+fn valid_service_type(s: &str) -> bool {
+    !s.is_empty()
+        && !s
+            .chars()
+            .any(|c| matches!(c, '"' | '<' | '>') || c.is_whitespace() || c.is_control())
+}
+
 pub fn parse_renderer(xml: &str, location: &str) -> Option<Device> {
+    parse_renderer_for(xml, location, None)
+}
+
+fn parse_renderer_for(xml: &str, location: &str, expected_ip: Option<IpAddr>) -> Option<Device> {
+    let valid_location = net::validate_lan_url(location, expected_ip)?;
+    let expected_ip = expected_ip.or_else(|| host_of(&valid_location).map(|a| a.ip()))?;
     let doc = roxmltree::Document::parse(xml).ok()?;
     let text = |n: roxmltree::Node, name: &str| {
         n.descendants()
@@ -166,9 +208,10 @@ pub fn parse_renderer(xml: &str, location: &str) -> Option<Device> {
             .map(|t| t.trim().to_owned())
     };
     let root = doc.root_element();
-    let base = text(root, "URLBase")
-        .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| location.to_owned());
+    let base = match text(root, "URLBase").filter(|b| !b.is_empty()) {
+        Some(ub) => net::validate_lan_url(&ub, Some(expected_ip))?,
+        None => valid_location,
+    };
     // The renderer may be one of several devices in the file.
     let device = root
         .descendants()
@@ -188,11 +231,12 @@ pub fn parse_renderer(xml: &str, location: &str) -> Option<Device> {
                         && c.text().is_some_and(|t| t.contains(kind))
                 })
         })?;
-        Some((
-            net::join_url(&base, &text(n, "controlURL")?),
-            text(n, "serviceType")?,
-            text(n, "SCPDURL").map(|u| net::join_url(&base, &u)),
-        ))
+        let control_url =
+            net::validate_lan_url(&net::join_url(&base, &text(n, "controlURL")?), Some(expected_ip))?;
+        let service_type = text(n, "serviceType").filter(|s| valid_service_type(s))?;
+        let scpd_url = text(n, "SCPDURL")
+            .and_then(|u| net::validate_lan_url(&net::join_url(&base, &u), Some(expected_ip)));
+        Some((control_url, service_type, scpd_url))
     };
     let (transport, transport_type, _) = service(":AVTransport:")?;
     let rendering = service(":RenderingControl:");
@@ -263,16 +307,25 @@ fn u16_at(p: &[u8], i: usize) -> Option<u16> {
 }
 
 /// The name at `i` (which may point back into the packet) and what follows.
-fn name_at(p: &[u8], mut i: usize) -> Option<(String, usize)> {
+/// The uncompressed portion before any compression pointer must stay within `limit`.
+fn name_at(p: &[u8], mut i: usize, limit: usize) -> Option<(String, usize)> {
     let mut labels: Vec<String> = Vec::new();
     let mut after = None;
+    let bound = limit.min(p.len());
     // Each pointer must go back, so this ends; the count is for safety.
     for _ in 0..64 {
+        let cur_limit = if after.is_none() { bound } else { p.len() };
+        if i >= cur_limit {
+            return None;
+        }
         let n = *p.get(i)? as usize;
         if n == 0 {
             return Some((labels.join("."), after.unwrap_or(i + 1)));
         }
         if n & 0xC0 == 0xC0 {
+            if i + 2 > cur_limit {
+                return None;
+            }
             let to = (n & 0x3F) << 8 | *p.get(i + 1)? as usize;
             after.get_or_insert(i + 2);
             if to >= i {
@@ -281,8 +334,16 @@ fn name_at(p: &[u8], mut i: usize) -> Option<(String, usize)> {
             i = to;
             continue;
         }
-        labels.push(String::from_utf8_lossy(p.get(i + 1..i + 1 + n)?).into_owned());
-        i += 1 + n;
+        // Reject reserved DNS label types (01xxxxxx and 10xxxxxx).
+        if n > 63 {
+            return None;
+        }
+        let end = i.checked_add(1)?.checked_add(n)?;
+        if end > cur_limit {
+            return None;
+        }
+        labels.push(String::from_utf8_lossy(p.get(i + 1..end)?).into_owned());
+        i = end;
     }
     None
 }
@@ -295,25 +356,37 @@ impl Answers {
             u32::from(u16_at(p, 6)?) + u32::from(u16_at(p, 8)?) + u32::from(u16_at(p, 10)?);
         let mut i = 12;
         for _ in 0..questions {
-            i = name_at(p, i)?.1 + 4;
+            i = name_at(p, i, p.len())?.1.checked_add(4)?;
         }
         for _ in 0..records {
-            let (name, at) = name_at(p, i)?;
+            let (name, at) = name_at(p, i, p.len())?;
             let key = name.to_lowercase();
             let kind = u16_at(p, at)?;
-            let len = u16_at(p, at + 8)? as usize;
-            let data = at + 10;
-            let bytes = p.get(data..data + len)?;
+            let len = u16_at(p, at.checked_add(8)?)? as usize;
+            let data = at.checked_add(10)?;
+            let data_end = data.checked_add(len)?;
+            let bytes = p.get(data..data_end)?;
             match kind {
                 TYPE_PTR if key == SERVICE => {
-                    let inst = name_at(p, data)?.0.to_lowercase();
+                    let (inst, after) = name_at(p, data, data_end)?;
+                    if after > data_end {
+                        return None;
+                    }
+                    let inst = inst.to_lowercase();
                     if !self.instances.contains(&inst) {
                         self.instances.push(inst);
                     }
                 }
                 TYPE_SRV => {
+                    if len < 6 {
+                        return None;
+                    }
                     let port = u16_at(p, data + 4)?;
-                    let target = name_at(p, data + 6)?.0.to_lowercase();
+                    let (target, after) = name_at(p, data + 6, data_end)?;
+                    if after > data_end {
+                        return None;
+                    }
+                    let target = target.to_lowercase();
                     self.srv.insert(key.clone(), (port, target));
                     self.from.insert(key, sender);
                 }
@@ -338,7 +411,7 @@ impl Answers {
                 }
                 _ => {}
             }
-            i = data + len;
+            i = data_end;
         }
         Some(())
     }
@@ -503,9 +576,83 @@ mod tests {
         assert_eq!(
             parse_renderer(
                 &xml.replace("AVTransport", "ContentDirectory"),
-                "http://h/x"
+                "http://192.168.1.40:9197/dmr"
             ),
             None
         );
+        // Malicious URLBase, off-host controlURL, invalid SCPDURL, and injected serviceType.
+        let bad_base = xml.replace("<device>", "<URLBase>http://127.0.0.1:8080/</URLBase><device>");
+        assert_eq!(
+            parse_renderer(&bad_base, "http://192.168.1.40:9197/dmr"),
+            None
+        );
+        let off_host_ctl = xml.replace("/av/control", "http://10.0.0.99/av/control");
+        assert_eq!(
+            parse_renderer(&off_host_ctl, "http://192.168.1.40:9197/dmr"),
+            None
+        );
+        let bad_scpd = xml.replace("/rc.xml", "http://169.254.169.254/latest/meta-data");
+        let d_scpd = parse_renderer(&bad_scpd, "http://192.168.1.40:9197/dmr").unwrap();
+        assert_eq!(d_scpd.dlna.rendering_scpd, None);
+        let bad_st = xml.replace(
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "urn:schemas-upnp-org:service:AVTransport:1\" bad=\"1",
+        );
+        assert_eq!(
+            parse_renderer(&bad_st, "http://192.168.1.40:9197/dmr"),
+            None
+        );
+    }
+
+    #[test]
+    fn host_of_and_mdns_bounds() {
+        assert_eq!(
+            host_of("http://192.168.1.40:9197?foo=1").map(|a| a.to_string()),
+            Some("192.168.1.40:9197".into())
+        );
+        assert_eq!(
+            host_of("http://192.168.1.40#frag").map(|a| a.to_string()),
+            Some("192.168.1.40:80".into())
+        );
+        assert_eq!(host_of("http://user@192.168.1.40:9197/x"), None);
+
+        // Truncated SRV RDATA (< 6 bytes) must be rejected.
+        let mut srv_short = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        srv_short.extend(label("x"));
+        srv_short.push(0);
+        srv_short.extend(TYPE_SRV.to_be_bytes());
+        srv_short.extend([0, 1, 0, 0, 0, 120, 0, 4, 0, 0, 0, 0]);
+        assert_eq!(Answers::default().add(&srv_short, Ipv4Addr::LOCALHOST), None);
+
+        // Reserved DNS label types (0x40, 0x80) must be rejected.
+        for bad_len in [0x40u8, 0x80u8] {
+            let pkt = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, bad_len, 0, 0, 0, 0, 0];
+            assert_eq!(Answers::default().add(&pkt, Ipv4Addr::LOCALHOST), None);
+        }
+
+        // PTR RDATA whose label overflows its declared rdlength must be rejected.
+        let mut ptr_over = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        for l in SERVICE.split('.') {
+            ptr_over.extend(label(l));
+        }
+        ptr_over.push(0);
+        ptr_over.extend(TYPE_PTR.to_be_bytes());
+        ptr_over.extend([0, 1, 0, 0, 0, 120, 0, 2]); // rdlength = 2
+        ptr_over.extend([5, b'a', b'b', b'c', b'd', b'e', 0]); // claims 5-byte label
+        assert_eq!(Answers::default().add(&ptr_over, Ipv4Addr::LOCALHOST), None);
+    }
+
+    #[test]
+    fn at_address_does_not_classify_plain_tcp_as_chromecast() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            if let Ok((s, _)) = listener.accept() {
+                drop(s);
+            }
+        });
+        let res = at_address(&addr.to_string());
+        assert!(res.is_err(), "plain TCP port must not be classified as Chromecast: {res:?}");
+        let _ = t.join();
     }
 }

@@ -43,13 +43,24 @@ unsafe extern "C" fn get_proc_address_trampoline(
     ctx: *mut c_void,
     name: *const c_char,
 ) -> *mut c_void {
-    let loader = unsafe { &*(ctx as *const ProcLoader<'_>) };
-    loader(unsafe { CStr::from_ptr(name) }) as *mut c_void
+    if ctx.is_null() || name.is_null() {
+        return std::ptr::null_mut();
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let loader = unsafe { &*(ctx as *const ProcLoader<'_>) };
+        loader(unsafe { CStr::from_ptr(name) }) as *mut c_void
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 unsafe extern "C" fn update_trampoline(ctx: *mut c_void) {
-    let f = unsafe { &*(ctx as *const UpdateFn) };
-    f();
+    if ctx.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = unsafe { &*(ctx as *const UpdateFn) };
+        f();
+    }));
 }
 
 impl RenderContext {
@@ -61,6 +72,17 @@ impl RenderContext {
     ///
     /// `on_update` is called from an mpv thread whenever a new frame should be
     /// drawn. It must not call into the player; it should only schedule a redraw.
+    ///
+    /// # Safety requirements
+    ///
+    /// - The caller must make the target OpenGL context current on the calling
+    ///   thread before calling `new_opengl`, [`update`](Self::update),
+    ///   [`render`](Self::render), [`report_swap`](Self::report_swap), and when
+    ///   dropping the returned [`RenderContext`].
+    /// - Any native display handle passed in [`NativeDisplay::Wayland`] or
+    ///   [`NativeDisplay::X11`] must be a valid pointer to the corresponding
+    ///   display connection and remain alive for the lifetime of this
+    ///   [`RenderContext`].
     pub fn new_opengl(
         player: &Player,
         display: NativeDisplay,
@@ -113,12 +135,13 @@ impl RenderContext {
             atomic_request_ptr: std::ptr::null_mut(),
             render_fd: render_fd(render_node.as_ref()),
         };
-        if render_node.is_some() {
+        if drm.render_fd >= 0 {
             params.push(mpv_render_param {
                 type_: MPV_RENDER_PARAM_DRM_DISPLAY_V2,
                 data: as_void(&mut drm),
             });
         }
+        let render_node = (drm.render_fd >= 0).then_some(render_node).flatten();
         params.push(mpv_render_param {
             type_: MPV_RENDER_PARAM_INVALID,
             data: std::ptr::null_mut(),
@@ -221,5 +244,32 @@ impl Drop for RenderContext {
             );
             (self.inner.api.mpv_render_context_free)(self.ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trampolines_catch_panics_and_handle_null() {
+        let name = std::ffi::CString::new("glGetString").unwrap();
+        assert!(
+            unsafe { get_proc_address_trampoline(std::ptr::null_mut(), name.as_ptr()) }.is_null()
+        );
+
+        let panicking_loader = |_name: &CStr| -> *const c_void { panic!("loader panic") };
+        let mut loader: ProcLoader<'_> = &panicking_loader;
+        assert!(
+            unsafe { get_proc_address_trampoline(as_void(&mut loader), std::ptr::null()) }
+                .is_null()
+        );
+        assert!(
+            unsafe { get_proc_address_trampoline(as_void(&mut loader), name.as_ptr()) }.is_null()
+        );
+
+        unsafe { update_trampoline(std::ptr::null_mut()) };
+        let update: Box<UpdateFn> = Box::new(Box::new(|| panic!("update panic")));
+        unsafe { update_trampoline(&*update as *const UpdateFn as *mut c_void) };
     }
 }

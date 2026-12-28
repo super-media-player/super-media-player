@@ -354,7 +354,7 @@ fn load_menu(ui: &AppWindow) {
 
 /// mpv's link for a title (it counts from 0).
 fn title_url(title: i32) -> String {
-    format!("dvd://{}", title - 1)
+    format!("dvd://{}", title.saturating_sub(1).max(0))
 }
 
 fn play_title(ui: &AppWindow, t: TitleStart, seek_to: Option<f64>) {

@@ -99,7 +99,9 @@ impl Settings {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        std::fs::write(&self.file, self.text())
+        let tmp = self.file.with_extension("txt.tmp");
+        std::fs::write(&tmp, self.text())?;
+        std::fs::rename(&tmp, &self.file)
     }
 }
 

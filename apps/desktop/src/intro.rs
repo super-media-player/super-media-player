@@ -194,11 +194,16 @@ impl Prints {
         let f = |i: usize| Some(f64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?));
         let u = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
         let (step, tail_start) = (f(0)?, f(8)?);
-        let (nh, nt) = (u(16)? as usize, u(20)? as usize);
-        if b.len() != 24 + 4 * (nh + nt) {
+        if !step.is_finite() || step <= 0.0 || !tail_start.is_finite() || tail_start < 0.0 {
             return None;
         }
-        let items: Vec<u32> = (0..nh + nt).map(|i| u(24 + 4 * i)).collect::<Option<_>>()?;
+        let (nh, nt) = (u(16)? as usize, u(20)? as usize);
+        let total = nh.checked_add(nt)?;
+        let expected_len = total.checked_mul(4)?.checked_add(24)?;
+        if b.len() != expected_len {
+            return None;
+        }
+        let items: Vec<u32> = (0..total).map(|i| u(24 + 4 * i)).collect::<Option<_>>()?;
         Some(Self {
             head: items[..nh].to_vec(),
             tail: items[nh..].to_vec(),
@@ -229,7 +234,7 @@ fn prints(path: &Path, duration: f64) -> Option<Prints> {
         tail_start,
     };
     if let Some(c) = cache {
-        let _ = std::fs::write(c, p.to_bytes());
+        let _ = crate::process::atomic_write(&c, &p.to_bytes(), false);
     }
     Some(p)
 }
@@ -460,8 +465,13 @@ fn probe_duration(path: &Path) -> Option<f64> {
     player
         .load(&path.to_string_lossy(), LoadMode::Replace)
         .ok()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
-        match rx.recv_timeout(Duration::from_secs(10)).ok()? {
+        let remaining = deadline.checked_duration_since(std::time::Instant::now())?;
+        match rx
+            .recv_timeout(remaining.min(Duration::from_secs(10)))
+            .ok()?
+        {
             PlayerEvent::FileLoaded => break,
             PlayerEvent::EndFile { .. } | PlayerEvent::Shutdown => return None,
             _ => {}

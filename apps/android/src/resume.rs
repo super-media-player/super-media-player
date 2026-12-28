@@ -90,7 +90,7 @@ impl Positions {
         let tmp = self.file.with_extension("tsv.tmp");
         if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &self.file))
         {
-            eprintln!("could not save the positions: {e}");
+            log::warn!("could not save the positions: {e}");
         }
     }
 }

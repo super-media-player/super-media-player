@@ -11,7 +11,7 @@
 //! by default and stops with the player.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -54,11 +54,49 @@ pub struct Server {
     pub url: String,
     pub state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
+    port: u16,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        // Wake a blocking accept() immediately so the port is freed before drop returns.
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], self.port)),
+            Duration::from_millis(200),
+        );
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct ClientSlot(Arc<AtomicUsize>);
+
+impl ClientSlot {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CLIENTS {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter.clone())),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -71,51 +109,80 @@ pub fn start(on_command: impl Fn(Command) + Send + Sync + 'static) -> Result<Ser
         .or_else(|_| TcpListener::bind("0.0.0.0:0"))
         .map_err(|e| format!("couldn't open a port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let token = secret();
-    let url = format!("http://{ip}:{port}/{token}/");
+    let host_port = SocketAddr::new(ip, port).to_string();
+    let host_only = match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    let url = format!("http://{host_port}/{token}/");
     let state = Arc::new(Mutex::new(State::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let (st, stop2) = (state.clone(), stop.clone());
     let on_command = Arc::new(on_command);
     let clients = Arc::new(AtomicUsize::new(0));
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("phone-remote".into())
         .spawn(move || {
-            while !stop2.load(Ordering::Relaxed) {
+            while !stop2.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if clients.load(Ordering::Relaxed) >= MAX_CLIENTS {
-                            continue;
+                        if stop2.load(Ordering::Acquire) {
+                            break;
                         }
-                        clients.fetch_add(1, Ordering::Relaxed);
-                        let (st, cmd, token, clients) = (
+                        let Some(slot) = ClientSlot::acquire(&clients) else {
+                            continue;
+                        };
+                        let (st, cmd, token, host_port, host_only) = (
                             st.clone(),
                             on_command.clone(),
                             token.clone(),
-                            clients.clone(),
+                            host_port.clone(),
+                            host_only.clone(),
                         );
-                        std::thread::spawn(move || {
-                            let _ = serve(stream, &token, &st, &*cmd);
-                            clients.fetch_sub(1, Ordering::Relaxed);
+                        let _ = std::thread::spawn(move || {
+                            let _slot = slot;
+                            let _ = serve(stream, &token, &host_port, &host_only, &st, &*cmd);
                         });
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(100));
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        if stop2.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
                     }
-                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
                 }
             }
         })
         .map_err(|e| e.to_string())?;
     log::info!("phone remote on port {port}");
-    Ok(Server { url, state, stop })
+    Ok(Server {
+        url,
+        state,
+        stop,
+        port,
+        thread: Some(thread),
+    })
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// One request (the page closes the connection after each).
 fn serve(
     stream: TcpStream,
     token: &str,
+    expected_host_port: &str,
+    expected_host_only: &str,
     state: &Mutex<State>,
     on_command: &dyn Fn(Command),
 ) -> std::io::Result<()> {
@@ -125,21 +192,56 @@ fn serve(
     let mut reader = BufReader::new(stream.try_clone()?.take(8192));
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    // The headers are not needed; read them so the client isn't cut off.
+    let mut host_hdr: Option<String> = None;
+    let mut origin_hdr: Option<String> = None;
+    let mut has_remote_hdr = false;
     let mut h = String::new();
     while reader.read_line(&mut h)? > 2 {
+        if let Some((k, v)) = h.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("host") {
+                host_hdr = Some(v.to_owned());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(v.to_owned());
+            } else if k.eq_ignore_ascii_case("x-smp-remote") && v == "1" {
+                has_remote_hdr = true;
+            }
+        }
         h.clear();
     }
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    let (status, ctype, body) = route(method, target, token, state, on_command);
+
+    let host_ok = host_hdr.as_deref().is_some_and(|hv| {
+        hv.eq_ignore_ascii_case(expected_host_port) || hv.eq_ignore_ascii_case(expected_host_only)
+    });
+    let expected_origin = format!("http://{expected_host_port}");
+    let origin_ok = if method == "POST" {
+        has_remote_hdr
+            && origin_hdr
+                .as_deref()
+                .is_none_or(|ov| ov.eq_ignore_ascii_case(&expected_origin))
+    } else {
+        true
+    };
+
+    let (status, ctype, body, location) = if !host_ok || !origin_ok {
+        ("403 Forbidden", "text/plain", "forbidden".to_owned(), None)
+    } else {
+        route(method, target, token, state, on_command)
+    };
     let mut out = stream;
     write!(
         out,
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
-         Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+         Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n",
         body.len()
     )?;
+    if let Some(loc) = location {
+        write!(out, "Location: {loc}\r\n")?;
+    }
+    write!(out, "Connection: close\r\n\r\n")?;
     out.write_all(body.as_bytes())
 }
 
@@ -149,18 +251,31 @@ fn route(
     token: &str,
     state: &Mutex<State>,
     on_command: &dyn Fn(Command),
-) -> (&'static str, &'static str, String) {
+) -> (&'static str, &'static str, String, Option<String>) {
     const NOT_FOUND: (&str, &str, &str) = ("404 Not Found", "text/plain", "not found");
-    let not_found = || (NOT_FOUND.0, NOT_FOUND.1, NOT_FOUND.2.to_owned());
+    let not_found = || (NOT_FOUND.0, NOT_FOUND.1, NOT_FOUND.2.to_owned(), None);
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let Some(rest) = path.strip_prefix('/').and_then(|p| p.strip_prefix(token)) else {
+    let Some(after_slash) = path.strip_prefix('/') else {
         return not_found();
     };
+    let (seg, rest) = match after_slash.find('/') {
+        Some(i) => (&after_slash[..i], &after_slash[i..]),
+        None => (after_slash, ""),
+    };
+    if !ct_eq(seg.as_bytes(), token.as_bytes()) {
+        return not_found();
+    }
     match (method, rest) {
-        ("GET", "/" | "") => ("200 OK", "text/html; charset=utf-8", PAGE.to_owned()),
+        ("GET", "") => (
+            "302 Found",
+            "text/plain",
+            String::new(),
+            Some(format!("/{token}/")),
+        ),
+        ("GET", "/") => ("200 OK", "text/html; charset=utf-8", PAGE.to_owned(), None),
         ("GET", "/state") => {
             let s = state.lock().map(|s| s.clone()).unwrap_or_default();
-            ("200 OK", "application/json", state_json(&s))
+            ("200 OK", "application/json", state_json(&s), None)
         }
         ("POST", cmd) => match cmd
             .strip_prefix("/cmd/")
@@ -168,7 +283,7 @@ fn route(
         {
             Some(c) => {
                 on_command(c);
-                ("200 OK", "text/plain", "ok".to_owned())
+                ("200 OK", "text/plain", "ok".to_owned(), None)
             }
             None => not_found(),
         },
@@ -211,16 +326,20 @@ fn json_str(s: &str) -> String {
     out + "\""
 }
 
+fn finite(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 fn state_json(s: &State) -> String {
     format!(
         "{{\"title\":{},\"artist\":{},\"position\":{:.1},\"duration\":{:.1},\"paused\":{},\"idle\":{},\"volume\":{:.0},\"muted\":{},\"skip\":{}}}",
         json_str(&s.title),
         json_str(&s.artist),
-        s.position,
-        s.duration,
+        finite(s.position),
+        finite(s.duration),
         s.paused,
         s.idle,
-        s.volume,
+        finite(s.volume),
         s.muted,
         json_str(&s.skip)
     )
@@ -304,7 +423,7 @@ button:active{transform:scale(.94)}
 const $=id=>document.getElementById(id);let dragging=false,volDrag=false;
 const fmt=t=>{t=Math.max(0,Math.floor(t));const h=Math.floor(t/3600),m=Math.floor(t/60)%60,s=t%60;
  return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(s).padStart(2,'0')};
-const cmd=(c,v)=>fetch('cmd/'+c+(v!==undefined?'?v='+v:''),{method:'POST'}).then(()=>setTimeout(poll,150)).catch(()=>{});
+const cmd=(c,v)=>fetch('cmd/'+c+(v!==undefined?'?v='+v:''),{method:'POST',headers:{'X-SMP-Remote':'1'}}).then(()=>setTimeout(poll,150)).catch(()=>{});
 function poll(){fetch('state').then(r=>r.json()).then(s=>{$('err').textContent='';
  $('title').textContent=s.idle?'Nothing playing':s.title;$('artist').textContent=s.artist;
  $('play').textContent=(s.paused||s.idle)?'▶':'⏸';$('dur').textContent=fmt(s.duration);
@@ -333,11 +452,22 @@ mod tests {
         let cmd = |c| got.lock().unwrap().push(c);
         let r = |m, t| route(m, t, "abc123", &state, &cmd);
         assert_eq!(r("GET", "/abc123/").0, "200 OK");
+        assert_eq!(r("GET", "/abc123").0, "302 Found");
+        assert_eq!(r("GET", "/abc123").3.as_deref(), Some("/abc123/"));
         assert_eq!(r("GET", "/").0, "404 Not Found");
         assert_eq!(r("GET", "/abc12/state").0, "404 Not Found");
+        assert_eq!(r("GET", "/abc123extra/state").0, "404 Not Found");
         assert_eq!(r("POST", "/wrong/cmd/toggle").0, "404 Not Found");
         let s = r("GET", "/abc123/state").2;
         assert!(s.contains(r#""title":"A \"film\" \u003cx>""#), "{s}");
+        // Non-finite floats serialize as valid JSON numbers (0.0).
+        let nan_state = state_json(&State {
+            position: f64::NAN,
+            duration: f64::INFINITY,
+            volume: f64::NEG_INFINITY,
+            ..Default::default()
+        });
+        assert!(serde_json::from_str::<serde_json::Value>(&nan_state).is_ok());
         assert_eq!(r("POST", "/abc123/cmd/seek-rel?v=-10").0, "200 OK");
         assert_eq!(r("POST", "/abc123/cmd/volume?v=999").0, "200 OK");
         assert_eq!(r("POST", "/abc123/cmd/seek?v=NaN").0, "404 Not Found");
@@ -367,15 +497,53 @@ mod tests {
         };
         let path = server.url.split_once("://").unwrap().1;
         let (host, rest) = path.split_once('/').unwrap();
-        let req = |method: &str, p: &str| {
+        let req = |method: &str, p: &str, host_hdr: &str, extra: &str| {
             let mut s = TcpStream::connect(host).unwrap();
-            write!(s, "{method} /{rest}{p} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            write!(
+                s,
+                "{method} /{rest}{p} HTTP/1.1\r\nHost: {host_hdr}\r\n{extra}\r\n"
+            )
+            .unwrap();
             let mut out = String::new();
             s.read_to_string(&mut out).unwrap();
             out
         };
-        assert!(req("GET", "").contains("SMP remote"));
-        assert!(req("POST", "cmd/next").starts_with("HTTP/1.1 200"));
+        assert!(req("GET", "", host, "").contains("SMP remote"));
+        // Wrong Host header rejected (DNS rebinding protection).
+        assert!(req("GET", "", "evil.example", "").starts_with("HTTP/1.1 403"));
+        // POST without X-SMP-Remote rejected (CSRF protection).
+        assert!(req("POST", "cmd/next", host, "").starts_with("HTTP/1.1 403"));
+        // POST with cross-origin Origin rejected.
+        assert!(
+            req(
+                "POST",
+                "cmd/next",
+                host,
+                "X-SMP-Remote: 1\r\nOrigin: http://evil.example\r\n"
+            )
+            .starts_with("HTTP/1.1 403")
+        );
+        // Valid POST with matching Origin and X-SMP-Remote succeeds.
+        assert!(
+            req(
+                "POST",
+                "cmd/next",
+                host,
+                &format!("X-SMP-Remote: 1\r\nOrigin: http://{host}\r\n")
+            )
+            .starts_with("HTTP/1.1 200")
+        );
         assert_eq!(*got.lock().unwrap(), vec![Command::Next]);
+        // Missing trailing slash redirects to /{token}/.
+        let token_only = rest.trim_end_matches('/');
+        let mut s = TcpStream::connect(host).unwrap();
+        write!(s, "GET /{token_only} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        let mut redir = String::new();
+        s.read_to_string(&mut redir).unwrap();
+        assert!(redir.starts_with("HTTP/1.1 302"), "{redir}");
+        assert!(
+            redir.contains(&format!("Location: /{token_only}/")),
+            "{redir}"
+        );
     }
 }

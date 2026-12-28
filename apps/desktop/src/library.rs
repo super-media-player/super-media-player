@@ -9,7 +9,8 @@
 //!
 //! Network calls run on worker threads; the UI only gets the results.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -87,14 +88,13 @@ fn load_links() -> Vec<Link> {
 
 fn save_links(list: &[Link]) {
     let Some(f) = links_file() else { return };
-    if let Some(d) = f.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     let text: String = list
         .iter()
         .map(|l| format!("{}\t{}\t{}\n", l.group, clean(&l.name), clean(&l.url)))
         .collect();
-    let _ = std::fs::write(f, text);
+    if let Err(e) = crate::process::atomic_write(&f, text.as_bytes(), true) {
+        log::warn!("could not save links to {}: {e}", f.display());
+    }
 }
 
 /// What a URL most likely is, for the group to save it in.
@@ -138,7 +138,7 @@ fn get_text(url: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     resp.body_mut()
         .with_config()
-        .limit(32 * 1024 * 1024)
+        .limit(8 * 1024 * 1024)
         .read_to_string()
         .map_err(|e| e.to_string())
 }
@@ -165,6 +165,140 @@ fn count_click(uuid: String) {
 
 // ---- podcasts ----
 
+const MAX_FEED_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_FEED_REDIRECTS: usize = 5;
+
+fn is_blocked_v4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_v4(v4),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(is_blocked_v4)
+        }
+    }
+}
+
+/// Reject non-canonical numeric IP literals like `2130706433`, `0x7f000001`, or `127.1`.
+fn is_numeric_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.split('.').all(|part| {
+            if part.is_empty() {
+                return false;
+            }
+            if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+                !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                part.bytes().all(|b| b.is_ascii_digit())
+            }
+        })
+}
+
+/// Strictly require `http://` or `https://` and reject loopback, private, and link-local hosts.
+fn validate_public_http_url(url: &str) -> Result<ureq::http::Uri, String> {
+    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invalid podcast URL".into());
+    }
+    let uri: ureq::http::Uri = url.parse().map_err(|_| "Invalid podcast URL".to_owned())?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| "Podcast URL must start with http:// or https://".to_owned())?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err("Podcast URL must start with http:// or https://".into());
+    }
+    let raw_host = uri
+        .host()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "Podcast URL has no host".to_owned())?;
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "ip6-localhost"
+        || host == "ip6-loopback"
+    {
+        return Err("Podcast URLs on local or private addresses aren't allowed".into());
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err("Podcast URLs on local or private addresses aren't allowed".into());
+        }
+    } else if is_numeric_host(&host) {
+        return Err("Podcast URLs with numeric IP forms aren't allowed".into());
+    }
+    Ok(uri)
+}
+
+fn check_resolved_addrs(uri: &ureq::http::Uri) -> Result<(), String> {
+    let host = uri
+        .host()
+        .unwrap_or_default()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let default_port = if uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    {
+        443
+    } else {
+        80
+    };
+    let port = uri.port_u16().unwrap_or(default_port);
+    if let Ok(addrs) = (host, port).to_socket_addrs() {
+        for addr in addrs {
+            if is_blocked_ip(addr.ip()) {
+                return Err("Podcast URLs on local or private addresses aren't allowed".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_redirect(base: &ureq::http::Uri, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("The podcast feed redirected to an invalid address".into());
+    }
+    let scheme = base.scheme_str().unwrap_or("https");
+    let authority = base
+        .authority()
+        .map(|a| a.as_str())
+        .ok_or_else(|| "Invalid podcast feed address".to_owned())?;
+    if loc.starts_with("//") {
+        return Ok(format!("{scheme}:{loc}"));
+    }
+    if let Some((s, _)) = loc.split_once("://") {
+        if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") {
+            return Ok(loc.to_owned());
+        }
+        return Err("The podcast feed redirected to a disallowed scheme".into());
+    }
+    if loc.starts_with('/') {
+        return Ok(format!("{scheme}://{authority}{loc}"));
+    }
+    let dir = match base.path().rfind('/') {
+        Some(i) => &base.path()[..=i],
+        None => "/",
+    };
+    Ok(format!("{scheme}://{authority}{dir}{loc}"))
+}
+
 pub fn search_podcasts(text: &str) -> Result<Vec<Show>, String> {
     let v = get_json(&format!(
         "https://itunes.apple.com/search?media=podcast&limit=50&term={}",
@@ -176,9 +310,11 @@ pub fn search_podcasts(text: &str) -> Result<Vec<Show>, String> {
         .map(|a| {
             a.iter()
                 .filter_map(|r| {
+                    let feed = r["feedUrl"].as_str()?.trim().to_owned();
+                    validate_public_http_url(&feed).ok()?;
                     Some(Show {
                         name: r["collectionName"].as_str()?.to_owned(),
-                        feed: r["feedUrl"].as_str()?.to_owned(),
+                        feed,
                         author: r["artistName"].as_str().unwrap_or("").to_owned(),
                     })
                 })
@@ -189,17 +325,41 @@ pub fn search_podcasts(text: &str) -> Result<Vec<Show>, String> {
 
 /// Episodes from a feed, newest first as the feed lists them.
 pub fn episodes(feed: &str) -> Result<Vec<Episode>, String> {
-    let mut resp = ureq::get(feed)
-        .header("User-Agent", AGENT)
-        .config()
+    let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
+        .max_redirects(0)
+        .http_status_as_error(false)
         .build()
-        .call()
-        .map_err(|e| format!("The podcast feed couldn't be loaded ({e})"))?;
+        .into();
+    let mut current = feed.trim().to_owned();
+    let mut resp = None;
+    for _ in 0..=MAX_FEED_REDIRECTS {
+        let uri = validate_public_http_url(&current)?;
+        check_resolved_addrs(&uri)?;
+        let r = agent
+            .get(&current)
+            .header("User-Agent", AGENT)
+            .call()
+            .map_err(|e| format!("The podcast feed couldn't be loaded ({e})"))?;
+        let code = r.status().as_u16();
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = r.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                return Err("The podcast feed redirected without a target".into());
+            };
+            current = resolve_redirect(&uri, loc)?;
+            continue;
+        }
+        if !(200..300).contains(&code) {
+            return Err(format!("The podcast feed couldn't be loaded (HTTP {code})"));
+        }
+        resp = Some(r);
+        break;
+    }
+    let mut resp = resp.ok_or_else(|| "The podcast feed redirected too many times".to_owned())?;
     let xml = resp
         .body_mut()
         .with_config()
-        .limit(64 * 1024 * 1024)
+        .limit(MAX_FEED_BYTES)
         .read_to_string()
         .map_err(|e| e.to_string())?;
     let mut list = parse_feed(&xml)?;
@@ -222,7 +382,8 @@ pub fn parse_feed(xml: &str) -> Result<Vec<Episode>, String> {
             .children()
             .find(|c| c.tag_name().name() == "enclosure")
             .and_then(|e| e.attribute("url"))
-            .map(String::from)
+            .map(|u| u.trim().to_owned())
+            .filter(|u| validate_public_http_url(u).is_ok())
         else {
             continue;
         };
@@ -277,9 +438,6 @@ fn load_shows() -> Vec<Show> {
 
 fn save_shows(list: &[Show]) {
     let Some(f) = podcasts_file() else { return };
-    if let Some(d) = f.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     let text: String = list
         .iter()
         .map(|s| {
@@ -291,7 +449,9 @@ fn save_shows(list: &[Show]) {
             )
         })
         .collect();
-    let _ = std::fs::write(f, text);
+    if let Err(e) = crate::process::atomic_write(&f, text.as_bytes(), true) {
+        log::warn!("could not save podcasts to {}: {e}", f.display());
+    }
 }
 
 /// The country part of the locale: "ro_MD.UTF-8" → "MD".
@@ -354,6 +514,20 @@ thread_local! {
     static LINKS: RefCell<Vec<Link>> = const { RefCell::new(Vec::new()) };
     static SHOWS: RefCell<Vec<Show>> = const { RefCell::new(Vec::new()) };
     static ROWS: RefCell<Option<Rows>> = const { RefCell::new(None) };
+    /// Bumped on tab switches, Back, and new async requests so stale replies are ignored.
+    static GEN: Cell<u64> = const { Cell::new(0) };
+}
+
+fn next_gen() -> u64 {
+    GEN.with(|c| {
+        let next = c.get().wrapping_add(1);
+        c.set(next);
+        next
+    })
+}
+
+fn is_current_gen(g: u64) -> bool {
+    GEN.with(|c| c.get() == g)
 }
 
 fn row(title: &str, detail: &str, primary: &str, secondary: &str) -> LibraryRow {
@@ -494,6 +668,8 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<setting
     let weak = ui.as_weak();
     ui.on_library_show(move || {
         let Some(ui) = weak.upgrade() else { return };
+        next_gen();
+        ui.set_library_busy(false);
         ui.set_library_status(SharedString::new());
         match ui.get_library_tab() {
             0 => show_rows(&ui, Rows::Links),
@@ -531,6 +707,7 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<setting
                 s.save();
             }
         }
+        let req = next_gen();
         ui.set_library_busy(true);
         ui.set_library_status("Searching…".into());
         let weak = ui.as_weak();
@@ -544,6 +721,9 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<setting
                 search_podcasts(&text).map(Rows::Shows)
             };
             let _ = weak.upgrade_in_event_loop(move |ui| {
+                if !is_current_gen(req) {
+                    return;
+                }
                 ui.set_library_busy(false);
                 match result {
                     Ok(rows) => {
@@ -597,12 +777,16 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<setting
                 let Some(show) = s.get(i).cloned() else {
                     return;
                 };
+                let req = next_gen();
                 ui.set_library_busy(true);
                 ui.set_library_status(format!("Loading {}…", show.name).into());
                 let weak = ui.as_weak();
                 std::thread::spawn(move || {
                     let r = episodes(&show.feed);
                     let _ = weak.upgrade_in_event_loop(move |ui| {
+                        if !is_current_gen(req) {
+                            return;
+                        }
                         ui.set_library_busy(false);
                         match r {
                             Ok(eps) => {
@@ -693,11 +877,10 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<setting
     let weak = ui.as_weak();
     ui.on_library_add(move |name, url| {
         let Some(ui) = weak.upgrade() else { return };
-        let url = url.trim().to_owned();
-        if !url.contains("://") {
+        let Some(url) = online::link(&url) else {
             ui.set_library_status("Type a full link, starting with http:// or https://".into());
             return;
-        }
+        };
         let group = GROUPS
             .get(ui.get_library_group().max(0) as usize)
             .copied()
@@ -786,6 +969,32 @@ fn shares_file() -> Option<PathBuf> {
     settings::config_dir().map(|d| d.join("shares.tsv"))
 }
 
+/// Strip any embedded password from a share URI (`scheme://user:pass@host/...`)
+/// so passwords are never passed on the command line, shown in the UI, or saved to disk.
+fn strip_uri_password(uri: &str) -> (String, Option<String>, Option<String>) {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return (uri.to_owned(), None, None);
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(auth_end);
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return (uri.to_owned(), None, None);
+    };
+    let Some((user, pass)) = userinfo.split_once(':') else {
+        return (uri.to_owned(), None, None);
+    };
+    let clean_uri = if user.is_empty() {
+        format!("{scheme}://{host}{tail}")
+    } else {
+        format!("{scheme}://{user}@{host}{tail}")
+    };
+    (
+        clean_uri,
+        (!user.is_empty()).then(|| user.to_owned()),
+        (!pass.is_empty()).then(|| pass.to_owned()),
+    )
+}
+
 fn load_shares() -> Vec<(String, String)> {
     let text = shares_file()
         .and_then(|f| std::fs::read_to_string(f).ok())
@@ -793,21 +1002,27 @@ fn load_shares() -> Vec<(String, String)> {
     text.lines()
         .filter_map(|l| {
             let (uri, user) = l.split_once('\t').unwrap_or((l, ""));
-            network::is_share(uri).then(|| (uri.trim().to_owned(), user.trim().to_owned()))
+            let uri = uri.trim();
+            network::is_share(uri).then(|| {
+                let (clean_uri, _, _) = strip_uri_password(uri);
+                (clean_uri, user.trim().to_owned())
+            })
         })
         .collect()
 }
 
 fn save_shares(list: &[(String, String)]) {
     let Some(f) = shares_file() else { return };
-    if let Some(d) = f.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     let text: String = list
         .iter()
-        .map(|(u, n)| format!("{}\t{}\n", clean(u), clean(n)))
+        .map(|(u, n)| {
+            let (clean_uri, _, _) = strip_uri_password(u);
+            format!("{}\t{}\n", clean(&clean_uri), clean(n))
+        })
         .collect();
-    let _ = std::fs::write(f, text);
+    if let Err(e) = crate::process::atomic_write(&f, text.as_bytes(), true) {
+        log::warn!("could not save shares to {}: {e}", f.display());
+    }
 }
 
 /// The top of the Network tab: media servers found, then saved shares.
@@ -858,12 +1073,16 @@ fn dlna_entries(control: &str, list: Vec<network::Entry>) -> Vec<Net> {
 
 /// Browse a DLNA folder on a worker thread, then show it.
 fn open_dlna(ui: &AppWindow, control: String, id: String, title: String) {
+    let req = next_gen();
     ui.set_library_busy(true);
     ui.set_library_status(format!("Opening {title}…").into());
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         let r = network::browse(&control, &id);
         let _ = weak.upgrade_in_event_loop(move |ui| {
+            if !is_current_gen(req) {
+                return;
+            }
             ui.set_library_busy(false);
             match r {
                 Ok(list) => {
@@ -956,12 +1175,24 @@ fn net_secondary(ui: &AppWindow, entry: Net) {
 }
 
 /// Mount a share on a worker thread, remember it, and open its folder.
-fn connect(ui: &AppWindow, uri: String, user: String, password: String) {
-    let uri = uri.trim().to_owned();
-    if !network::is_share(&uri) {
+fn connect(ui: &AppWindow, uri: String, mut user: String, mut password: String) {
+    let raw_uri = uri.trim().to_owned();
+    if !network::is_share(&raw_uri) {
         ui.set_library_status("Type an address like smb://nas/music, sftp://me@server/videos or davs://cloud.example/dav".into());
         return;
     }
+    let (uri, embedded_user, embedded_pass) = strip_uri_password(&raw_uri);
+    if user.is_empty()
+        && let Some(u) = embedded_user
+    {
+        user = u;
+    }
+    if password.is_empty()
+        && let Some(p) = embedded_pass
+    {
+        password = p;
+    }
+    let req = next_gen();
     ui.set_library_busy(true);
     ui.set_library_status(format!("Connecting to {uri}…").into());
     let weak = ui.as_weak();
@@ -969,6 +1200,9 @@ fn connect(ui: &AppWindow, uri: String, user: String, password: String) {
         let r = network::mount(&uri, &user, &password)
             .and_then(|dir| dir_entries(&dir).map(|e| (dir, e)));
         let _ = weak.upgrade_in_event_loop(move |ui| {
+            if !is_current_gen(req) {
+                return;
+            }
             ui.set_library_busy(false);
             match r {
                 Ok((dir, list)) => {
@@ -996,12 +1230,16 @@ fn install_network(ui: &AppWindow) {
     let weak = ui.as_weak();
     ui.on_library_rescan(move || {
         let Some(ui) = weak.upgrade() else { return };
+        let req = next_gen();
         ui.set_library_busy(true);
         ui.set_library_status("Looking for media servers on your network…".into());
         let weak = ui.as_weak();
         std::thread::spawn(move || {
             let found = network::discover(Duration::from_secs(3));
             let _ = weak.upgrade_in_event_loop(move |ui| {
+                if !is_current_gen(req) {
+                    return;
+                }
                 ui.set_library_busy(false);
                 let n = found.len();
                 SERVERS.with_borrow_mut(|s| *s = found);
@@ -1033,6 +1271,8 @@ fn install_network(ui: &AppWindow) {
     let weak = ui.as_weak();
     ui.on_library_back(move || {
         let Some(ui) = weak.upgrade() else { return };
+        next_gen();
+        ui.set_library_busy(false);
         match ROWS.with_borrow(|r| r.clone()) {
             Some(Rows::Episodes(_)) => {
                 show_rows(&ui, Rows::Shows(SHOWS.with_borrow(|s| s.clone())))
@@ -1112,5 +1352,31 @@ mod tests {
         let e = parse_feed(feed).unwrap();
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].detail, "18 Nov 2026 · 1:02:05");
+
+        // Unsafe / local / private podcast URLs are rejected.
+        for bad in [
+            "file:///etc/passwd",
+            "http://127.0.0.1/feed.xml",
+            "http://localhost/feed.xml",
+            "http://[::1]/feed.xml",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/feed.xml",
+            "http://172.16.0.1/feed.xml",
+            "http://192.168.1.1/feed.xml",
+            "http://[fc00::1]/feed.xml",
+            "http://0.0.0.0/feed.xml",
+            "edl://%5%/etc/passwd",
+        ] {
+            assert!(validate_public_http_url(bad).is_err(), "{bad}");
+        }
+        assert!(validate_public_http_url("https://feeds.example.com/show.xml").is_ok());
+        assert_eq!(
+            strip_uri_password("sftp://alice:s3cr3t@nas.local/videos"),
+            (
+                "sftp://alice@nas.local/videos".to_owned(),
+                Some("alice".to_owned()),
+                Some("s3cr3t".to_owned()),
+            )
+        );
     }
 }

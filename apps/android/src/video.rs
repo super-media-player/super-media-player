@@ -68,7 +68,7 @@ unsafe extern "C" {
     fn glBindFramebuffer(target: u32, fb: u32);
     fn glFramebufferTexture2D(target: u32, at: u32, kind: u32, tex: u32, level: i32);
     fn glCheckFramebufferStatus(target: u32) -> u32;
-    fn glFlush();
+    fn glFinish();
 }
 
 /// mpv's OpenGL context.
@@ -105,12 +105,15 @@ impl Context {
                 return Err("the window has no OpenGL context".into());
             }
             let mut id = 0;
-            eglQueryContext(display, window, EGL_CONFIG_ID, &mut id);
+            if eglQueryContext(display, window, EGL_CONFIG_ID, &mut id) == 0 {
+                return Err(format!("eglQueryContext: {:#x}", eglGetError()));
+            }
             let mut config: Handle = std::ptr::null_mut();
             let mut found = 0;
             let wanted = [EGL_CONFIG_ID, id, EGL_NONE];
-            eglChooseConfig(display, wanted.as_ptr(), &mut config, 1, &mut found);
-            if found < 1 {
+            if eglChooseConfig(display, wanted.as_ptr(), &mut config, 1, &mut found) == 0
+                || found < 1
+            {
                 return Err(format!("no EGL config {id}"));
             }
             let attr = [EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE];
@@ -235,11 +238,11 @@ impl Video {
             false,
         )
         .map_err(|e| e.to_string())?;
-        // SAFETY: the context is current. The window's context only sees what
-        // was sent to the GPU before it draws.
-        unsafe { glFlush() };
+        // SAFETY: the context is current. Tiled GPUs need glFinish so the
+        // window's shared context sees the completed render before sampling.
+        unsafe { glFinish() };
         let Some(old) = old else { return Ok(None) };
-        old.delete();
+        drop(old);
         let id = NonZeroU32::new(self.target.texture).ok_or("no texture")?;
         // SAFETY: a texture shared with the window's context; the app takes
         // the image away before this is dropped.
@@ -292,18 +295,24 @@ impl Target {
             size,
         };
         if status != GL_FRAMEBUFFER_COMPLETE {
-            this.delete();
+            drop(this);
             return Err(format!("no {}x{} picture: {status:#x}", size.0, size.1));
         }
         Ok(this)
     }
+}
 
-    /// With mpv's context current.
-    fn delete(self) {
-        // SAFETY: names made by this context; zero is ignored.
-        unsafe {
-            glDeleteFramebuffers(1, &self.framebuffer);
-            glDeleteTextures(1, &self.texture);
+impl Drop for Target {
+    /// Must be dropped while mpv's context is current (or after zeroing names).
+    fn drop(&mut self) {
+        if self.framebuffer != 0 || self.texture != 0 {
+            // SAFETY: names made by this context; zero is ignored.
+            unsafe {
+                glDeleteFramebuffers(1, &self.framebuffer);
+                glDeleteTextures(1, &self.texture);
+            }
+            self.framebuffer = 0;
+            self.texture = 0;
         }
     }
 }
@@ -313,12 +322,15 @@ impl Drop for Video {
         match self.context.enter() {
             Ok(_restore) => {
                 self.mpv = None;
-                std::mem::take(&mut self.target).delete();
+                drop(std::mem::take(&mut self.target));
             }
             // mpv must still be told, or it waits for its frames for ever.
             Err(e) => {
                 log::error!("{e}");
                 self.mpv = None;
+                // Context is not current; don't issue GL deletes on the wrong context.
+                self.target.framebuffer = 0;
+                self.target.texture = 0;
             }
         }
     }

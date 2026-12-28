@@ -10,6 +10,7 @@ import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.util.List;
 
 /**
@@ -29,12 +30,22 @@ public class ShareProvider extends ContentProvider {
     }
 
     private File file(Uri uri) throws FileNotFoundException {
+        Context context = getContext();
+        if (context == null) {
+            throw new FileNotFoundException("not shared");
+        }
         List<String> path = uri.getPathSegments();
         // (A name with a slash in it would lead out of the folder.)
         if (path.size() == 1 && !path.get(0).contains("/") && !path.get(0).startsWith(".")) {
-            File file = new File(folder(getContext()), path.get(0));
-            if (file.isFile()) {
-                return file;
+            File folder = folder(context);
+            File file = new File(folder, path.get(0));
+            try {
+                String inside = folder.getCanonicalPath() + File.separator;
+                if (file.getCanonicalPath().startsWith(inside) && file.isFile()) {
+                    return file;
+                }
+            } catch (IOException e) {
+                throw new FileNotFoundException("not shared");
             }
         }
         throw new FileNotFoundException("not shared");
@@ -47,6 +58,9 @@ public class ShareProvider extends ContentProvider {
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+        if (!"r".equals(mode)) {
+            throw new SecurityException("read-only provider");
+        }
         return ParcelFileDescriptor.open(file(uri), ParcelFileDescriptor.MODE_READ_ONLY);
     }
 

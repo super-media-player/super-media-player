@@ -6,11 +6,12 @@
 //! only this user can read, so other users' programs can't send files). A
 //! new start with files connects, sends them one per line, and exits.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const HELLO: &str = "SMP1 open";
+const MAX_MSG_BYTES: u64 = 256 * 1024;
 
 /// This player owns the socket.
 static LISTENING: AtomicBool = AtomicBool::new(false);
@@ -18,13 +19,21 @@ static LISTENING: AtomicBool = AtomicBool::new(false);
 /// Where the running player listens.
 #[cfg(unix)]
 pub fn socket_path() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) if Path::new(&dir).is_dir() => PathBuf::from(dir).join("super-media-player.sock"),
-        _ => {
-            let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
-            std::env::temp_dir().join(format!("super-media-player-{user}.sock"))
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let p = PathBuf::from(dir);
+        if std::fs::metadata(&p).is_ok_and(|m| m.is_dir() && m.uid() == uid) {
+            return p.join("super-media-player.sock");
         }
     }
+    if let Some(cache) = crate::settings::cache_dir() {
+        return cache.join("run").join("super-media-player.sock");
+    }
+    std::env::temp_dir()
+        .join(format!("super-media-player-{uid}"))
+        .join("super-media-player.sock")
 }
 
 /// The message for `inputs`: paths made absolute, so the running player,
@@ -76,6 +85,18 @@ fn port_file() -> Option<PathBuf> {
 }
 
 #[cfg(not(unix))]
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(not(unix))]
 pub fn forward(inputs: &[String]) -> bool {
     let Some(text) = port_file().and_then(|f| std::fs::read_to_string(f).ok()) else {
         return false;
@@ -93,18 +114,51 @@ pub fn forward(inputs: &[String]) -> bool {
         return false;
     };
     let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
     let cwd = std::env::current_dir().unwrap_or_default();
-    s.write_all(format!("{secret}\n{}", message(inputs, &cwd)).as_bytes())
-        .is_ok()
+    if s.write_all(format!("{secret}\n{}", message(inputs, &cwd)).as_bytes())
+        .is_err()
+    {
+        return false;
+    }
+    let _ = s.flush();
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let mut ack = String::new();
+    let mut reader = BufReader::new(s.take(64));
+    reader.read_line(&mut ack).is_ok() && ack.trim() == "SMP1 ok"
 }
 
 /// Listen for files sent by later starts; `on_open` runs on a worker thread.
 #[cfg(unix)]
 pub fn listen(on_open: impl Fn(Vec<String>) + Send + 'static) {
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     let path = socket_path();
-    // A socket file nobody answers on is left from a crash: replace it.
-    if path.exists() && UnixStream::connect(&path).is_err() {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if let Some(parent) = path.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        if let Err(e) = builder.create(parent) {
+            log::info!("single instance: can't prepare {}: {e}", parent.display());
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(parent) else {
+            return;
+        };
+        if !meta.is_dir() || meta.uid() != uid {
+            log::warn!(
+                "single instance: refusing unsafe socket directory {}",
+                parent.display()
+            );
+            return;
+        }
+    }
+    // Remove only a stale socket (never follow or unlink symlinks).
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && meta.file_type().is_socket()
+        && UnixStream::connect(&path).is_err()
+    {
         let _ = std::fs::remove_file(&path);
     }
     let listener = match UnixListener::bind(&path) {
@@ -114,6 +168,7 @@ pub fn listen(on_open: impl Fn(Vec<String>) + Send + 'static) {
             return;
         }
     };
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     LISTENING.store(true, Ordering::Relaxed);
     std::thread::Builder::new()
         .name("instance".into())
@@ -121,7 +176,10 @@ pub fn listen(on_open: impl Fn(Vec<String>) + Send + 'static) {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                 let mut text = String::new();
-                for line in BufReader::new(stream).lines().take(10_000) {
+                for line in BufReader::new(stream.take(MAX_MSG_BYTES))
+                    .lines()
+                    .take(10_000)
+                {
                     match line {
                         Ok(l) => {
                             text.push_str(&l);
@@ -156,7 +214,7 @@ pub fn listen(on_open: impl Fn(Vec<String>) + Send + 'static) {
         return;
     }
     let secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    if std::fs::write(&file, format!("{port} {secret}")).is_err() {
+    if crate::process::atomic_write(&file, format!("{port} {secret}").as_bytes(), true).is_err() {
         return;
     }
     LISTENING.store(true, Ordering::Relaxed);
@@ -165,8 +223,15 @@ pub fn listen(on_open: impl Fn(Vec<String>) + Send + 'static) {
         .spawn(move || {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                let mut lines = BufReader::new(stream).lines();
-                if lines.next().and_then(Result::ok).as_deref() != Some(secret.as_str()) {
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                let Ok(mut writer) = stream.try_clone() else {
+                    continue;
+                };
+                let mut lines = BufReader::new(stream.take(MAX_MSG_BYTES)).lines();
+                let Some(got_secret) = lines.next().and_then(Result::ok) else {
+                    continue;
+                };
+                if !ct_eq(got_secret.as_bytes(), secret.as_bytes()) {
                     continue;
                 }
                 let text: String = lines
@@ -175,6 +240,8 @@ pub fn listen(on_open: impl Fn(Vec<String>) + Send + 'static) {
                     .map(|l| l + "\n")
                     .collect();
                 if let Some(inputs) = parse(&text) {
+                    let _ = writer.write_all(b"SMP1 ok\n");
+                    let _ = writer.flush();
                     on_open(inputs);
                 }
             }

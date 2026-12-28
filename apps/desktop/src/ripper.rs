@@ -45,7 +45,7 @@ pub struct Tool {
 }
 
 fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    crate::process::home_dir()
 }
 
 impl Tool {
@@ -96,6 +96,35 @@ pub fn tool() -> Option<Tool> {
             label: "MakeMKV",
             settings: home().map(|h| h.join(".MakeMKV/settings.conf")),
         });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mac = Path::new("/Applications/MakeMKV.app/Contents/MacOS/makemkvcon");
+        if crate::process::is_executable(mac) {
+            return Some(Tool {
+                program: mac.to_owned(),
+                args: Vec::new(),
+                label: "MakeMKV",
+                settings: home().map(|h| h.join("Library/MakeMKV/settings.conf")),
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        for candidate in [
+            r"C:\Program Files (x86)\MakeMKV\makemkvcon64.exe",
+            r"C:\Program Files\MakeMKV\makemkvcon64.exe",
+        ] {
+            let p = Path::new(candidate);
+            if p.is_file() {
+                return Some(Tool {
+                    program: p.to_owned(),
+                    args: Vec::new(),
+                    label: "MakeMKV",
+                    settings: home().map(|h| h.join(".MakeMKV/settings.conf")),
+                });
+            }
+        }
     }
     if flatpak_installed() {
         return Some(Tool::flatpak());
@@ -300,7 +329,10 @@ fn fields(s: &str) -> Vec<String> {
 fn duration_secs(s: &str) -> u64 {
     s.split(':')
         .try_fold(0u64, |acc, p| {
-            p.trim().parse::<u64>().ok().map(|n| acc * 60 + n)
+            p.trim()
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| acc.checked_mul(60)?.checked_add(n))
         })
         .unwrap_or(0)
 }
@@ -458,7 +490,12 @@ fn with_key(settings: &str, key: &str) -> String {
 /// file, as its Help → Register does. Then check MakeMKV no longer asks.
 pub fn register(tool: &Tool, key: &str) -> Result<(), String> {
     let key = key.trim();
-    if key.len() < 20 || key.chars().any(|c| c.is_whitespace() || c == '"') {
+    if key.len() < 20
+        || key.starts_with('-')
+        || key
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '"')
+    {
         return Err("That doesn't look like a MakeMKV key".into());
     }
     let via_reg = !key.starts_with("T-")
@@ -475,11 +512,8 @@ pub fn register(tool: &Tool, key: &str) -> Result<(), String> {
             });
     if !via_reg {
         let path = tool.settings.clone().ok_or("no home folder")?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
         let old = std::fs::read_to_string(&path).unwrap_or_default();
-        std::fs::write(&path, with_key(&old, key))
+        crate::process::atomic_write(&path, with_key(&old, key).as_bytes(), true)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         log::info!("MakeMKV key written to {}", path.display());
     }
@@ -512,15 +546,31 @@ pub struct Progress {
 /// Lets the UI stop a running rip.
 #[derive(Clone, Default)]
 pub struct Cancel(
-    Arc<Mutex<Option<Child>>>,
+    Arc<Mutex<Option<(Child, bool)>>>,
     Arc<std::sync::atomic::AtomicBool>,
 );
 
 impl Cancel {
     pub fn cancel(&self) {
         self.1.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(child) = self.0.lock().ok().as_mut().and_then(|c| c.as_mut()) {
+        let mut flatpak = false;
+        if let Ok(mut guard) = self.0.lock()
+            && let Some((child, is_flatpak)) = guard.as_mut()
+        {
             let _ = child.kill();
+            flatpak = *is_flatpak;
+        }
+        if flatpak {
+            let _ = std::thread::Builder::new()
+                .name("flatpak-kill".into())
+                .spawn(|| {
+                    let _ = crate::process::command("flatpak")
+                        .args(["kill", FLATPAK_ID])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                });
         }
     }
     /// The flag [`Cancel::cancel`] sets, for work that isn't a MakeMKV run.
@@ -529,6 +579,17 @@ impl Cancel {
     }
     fn cancelled(&self) -> bool {
         self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Wait briefly until a cancelled child process has been reaped.
+    pub fn wait_stopped(&self, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let running = self.0.lock().ok().is_some_and(|g| g.is_some());
+            if !running {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
 }
 
@@ -542,11 +603,15 @@ pub fn rip(
     cancel: &Cancel,
     mut progress: impl FnMut(Progress),
 ) -> Result<PathBuf, RipError> {
+    if cancel.cancelled() {
+        return Err(RipError::Cancelled);
+    }
     std::fs::create_dir_all(dest)
         .map_err(|e| RipError::Failed(format!("{}: {e}", dest.display())))?;
     // Files from earlier rips into the same folder are older than this; only
     // what this rip wrote may be cleaned up or reported.
     let started = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+    let is_flatpak = tool.label == "MakeMKV (Flatpak)";
     let mut child = tool
         .command()
         .args(["-r", "--progress=-same", "--cache=1", "mkv"])
@@ -560,7 +625,20 @@ pub fn rip(
         .map_err(|e| RipError::Failed(format!("could not run MakeMKV: {e}")))?;
     let stdout = child.stdout.take().expect("piped stdout");
     if let Ok(mut slot) = cancel.0.lock() {
-        *slot = Some(child);
+        if cancel.cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            if is_flatpak {
+                let _ = crate::process::command("flatpak")
+                    .args(["kill", FLATPAK_ID])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            return Err(RipError::Cancelled);
+        }
+        *slot = Some((child, is_flatpak));
     }
 
     // Just the file name: the name comes from the disc, via MakeMKV.
@@ -582,7 +660,7 @@ pub fn rip(
                     f[1].parse::<u64>().unwrap_or(0),
                     f[2].parse::<u64>().unwrap_or(0),
                 );
-                if let Some(pct) = (total * 100).checked_div(max) {
+                if let Some(pct) = total.saturating_mul(100).checked_div(max) {
                     let pct = pct.min(100) as u32;
                     if pct != state.percent {
                         state.percent = pct;
@@ -607,7 +685,7 @@ pub fn rip(
         .lock()
         .ok()
         .and_then(|mut c| c.take())
-        .and_then(|mut c| c.wait().ok());
+        .and_then(|(mut c, _)| c.wait().ok());
 
     let this_rip = |p: &PathBuf| {
         std::fs::metadata(p)
@@ -663,8 +741,7 @@ fn newest_mkv(dir: &Path) -> Option<PathBuf> {
 /// it belongs to the player and is deleted once played ([`discard`],
 /// [`clean_leftovers`]).
 pub fn temp_root() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let videos = videos_dir(&home).unwrap_or_else(|| home.join("Videos"));
+    let videos = crate::process::videos_dir()?;
     Some(
         videos
             .join("Super Media Player")
@@ -674,17 +751,7 @@ pub fn temp_root() -> Option<PathBuf> {
 
 /// The folder one disc is ripped into: [`temp_root`]/<disc name>.
 pub fn destination(disc_name: &str) -> Option<PathBuf> {
-    let safe: String = disc_name
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || " -_.()".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let safe = safe.trim().trim_matches('.').to_owned();
+    let safe = crate::process::sanitize_filename(disc_name);
     let safe = if safe.is_empty() {
         "Disc".to_owned()
     } else {
@@ -761,33 +828,10 @@ pub fn clean_leftovers(min_age: std::time::Duration) {
     }
 }
 
-/// XDG_VIDEOS_DIR from ~/.config/user-dirs.dirs, when set.
-fn videos_dir(home: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(home.join(".config/user-dirs.dirs")).ok()?;
-    let line = text.lines().find(|l| l.starts_with("XDG_VIDEOS_DIR="))?;
-    let v = line.split_once('=')?.1.trim().trim_matches('"');
-    let v = v.replace("$HOME", &home.to_string_lossy());
-    (!v.is_empty()).then(|| PathBuf::from(v))
-}
-
 /// Free bytes on the file system holding `dir` (or its nearest existing
-/// parent), from `df`.
+/// parent).
 pub fn free_bytes(dir: &Path) -> Option<u64> {
-    let mut d = dir;
-    while !d.exists() {
-        d = d.parent()?;
-    }
-    let out = crate::process::command("df")
-        .args(["-B1", "--output=avail"])
-        .arg(d)
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .nth(1)?
-        .trim()
-        .parse()
-        .ok()
+    crate::process::free_bytes(dir)
 }
 
 /// "2:13:44"

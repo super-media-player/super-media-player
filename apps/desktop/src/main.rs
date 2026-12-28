@@ -385,14 +385,53 @@ fn set_shown_colour(ui: &AppWindow, key: &str, colour: slint::Color) -> bool {
 
 /// Show a folder in the desktop's file manager (or a web page in its browser).
 fn open_folder(dir: &Path) -> std::io::Result<()> {
-    let opener = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
+    let raw = dir.to_string_lossy();
+    if raw.chars().any(char::is_control) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid path or URL",
+        ));
+    }
+    let is_url = raw.starts_with("https://") || raw.starts_with("http://");
+    let target: PathBuf = if is_url {
+        dir.to_path_buf()
     } else {
-        "xdg-open"
+        let full = process::full_path(dir);
+        let s = full.to_string_lossy();
+        if cfg!(windows) {
+            if s.starts_with('/') || s.starts_with('-') {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing path that starts with a flag character",
+                ));
+            }
+            full
+        } else if s.starts_with('-') {
+            Path::new(".").join(full)
+        } else {
+            full
+        }
     };
-    crate::process::command(opener).arg(dir).spawn().map(|_| ())
+    let mut cmd = if cfg!(windows) {
+        let mut c = crate::process::command("explorer");
+        c.arg(&target);
+        c
+    } else if cfg!(target_os = "macos") {
+        let mut c = crate::process::command("open");
+        c.arg("--").arg(&target);
+        c
+    } else {
+        let mut c = crate::process::command("xdg-open");
+        c.arg(&target);
+        c
+    };
+    let mut child = cmd.spawn()?;
+    let _ = std::thread::Builder::new()
+        .name("open-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 thread_local! {
@@ -434,11 +473,13 @@ fn parse_args() -> Args {
                 })
             }
             "--snapshot-delay" => {
-                if let (Some(s), Some(secs)) = (
+                if let (Some(s), Some(delay)) = (
                     snapshot.as_mut(),
-                    it.next().and_then(|v| v.parse::<f64>().ok()),
+                    it.next()
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .and_then(|secs| Duration::try_from_secs_f64(secs).ok()),
                 ) {
-                    s.after = Duration::from_secs_f64(secs);
+                    s.after = delay;
                 }
             }
             "--playlist" => show_playlist = true,
@@ -529,13 +570,18 @@ fn self_test() -> i32 {
     }
     let libs: &[(&[&str], &str, bool)] = &[
         (
-            &["libcdio_paranoia.so.2"],
+            &[
+                "libcdio_paranoia.so.2",
+                "libcdio_paranoia.2.dylib",
+                "libcdio_paranoia-2.dll",
+            ],
             "exact CD ripping (libcdio-paranoia)",
             linux,
         ),
         (
             &[
                 "libchromaprint.so.1",
+                "libchromaprint.1.dylib",
                 "libchromaprint.dylib",
                 "chromaprint.dll",
             ],
@@ -543,7 +589,12 @@ fn self_test() -> i32 {
             false,
         ),
         (
-            &["libaacs.so.0", "libaacs.dylib", "libaacs.dll"],
+            &[
+                "libaacs.so.0",
+                "libaacs.0.dylib",
+                "libaacs.dylib",
+                "libaacs.dll",
+            ],
             "Blu-ray decryption (libaacs)",
             false,
         ),
@@ -555,6 +606,7 @@ fn self_test() -> i32 {
         (
             &[
                 "libprojectM-4.so.4",
+                "libprojectM-4.4.dylib",
                 "libprojectM-4.dylib",
                 "projectM-4.dll",
             ],
@@ -590,6 +642,15 @@ enum Input {
     Url(String),
 }
 
+/// URL schemes accepted from external inputs (CLI, IPC, pasted text).
+/// Rejects mpv pseudo-protocols such as `edl://`, `lavfi://`, `fd://`,
+/// `fdclose://`, `memory://`, `hex://`, `av://`, `mf://`, `appending://`,
+/// and `archive://`.
+const ALLOWED_URL_SCHEMES: &[&str] = &[
+    "http", "https", "rtsp", "rtmp", "rtmps", "mms", "mmsh", "srt", "smb", "sftp", "dav", "davs",
+    "ftp", "ftps", "dvd", "bd", "cdda",
+];
+
 /// Parse one line of pasted or typed text, or a command-line argument:
 /// a URL, a file:// URI, a quoted path, or a path starting with ~.
 fn parse_input(s: &str) -> Option<Input> {
@@ -597,17 +658,43 @@ fn parse_input(s: &str) -> Option<Input> {
     if s.is_empty() || s.starts_with('#') {
         return None;
     }
-    if let Some(rest) = s.strip_prefix("file://") {
+    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://") {
         // file:///path or file://localhost/path
+        let rest = &s[7..];
         let path = rest.strip_prefix("localhost").unwrap_or(rest);
-        return Some(Input::Path(PathBuf::from(percent_decode(path))));
+        let decoded = percent_decode(path);
+        #[cfg(windows)]
+        let decoded = {
+            let b = decoded.as_bytes();
+            if b.len() >= 4
+                && b[0] == b'/'
+                && b[1].is_ascii_alphabetic()
+                && b[2] == b':'
+                && (b[3] == b'/' || b[3] == b'\\')
+            {
+                decoded[1..].to_owned()
+            } else {
+                decoded
+            }
+        };
+        return Some(Input::Path(PathBuf::from(decoded)));
     }
-    if s.contains("://") {
-        return Some(Input::Url(s.to_owned()));
+    if let Some((scheme, _)) = s.split_once("://") {
+        if ALLOWED_URL_SCHEMES
+            .iter()
+            .any(|a| scheme.eq_ignore_ascii_case(a))
+        {
+            return Some(Input::Url(s.to_owned()));
+        }
+        log::warn!("rejected URL with unsupported scheme: {scheme}");
+        return None;
     }
-    let path = match s.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME").map(|h| Path::new(&h).join(rest))?,
-        None => PathBuf::from(s),
+    let path = if let Some(rest) = s.strip_prefix("~/") {
+        process::home_dir()?.join(rest)
+    } else if cfg!(windows) && s.starts_with("~\\") {
+        process::home_dir()?.join(&s[2..])
+    } else {
+        PathBuf::from(s)
     };
     Some(Input::Path(process::full_path(&path)))
 }
@@ -646,6 +733,7 @@ fn select_backend(s: &Settings) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    crate::process::harden_dll_search_order();
     env_logger::Builder::from_env(
         env_logger::Env::default()
             .default_filter_or("warn,super_media_player=info,player_core=info"),
@@ -896,10 +984,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     s.save();
     // Shut mpv down here, in order, rather than in thread-local destructors
     // at process exit: drop every handle to the player, the window last.
-    scripts::limit_shutdown();
+    let _shutdown_guard = scripts::limit_shutdown();
     UI_STATE.with_borrow_mut(|s| *s = None);
     PLAYER.with_borrow_mut(|p| *p = None);
     drop(player);
+    drop(_shutdown_guard);
     drop(ui);
     autocrop::tidy_up();
     discard_rips_on_exit();
@@ -959,6 +1048,7 @@ fn watch_rips(player: &Player) {
 fn discard_rips_on_exit() {
     if let Some(c) = RIP_CANCEL.with_borrow_mut(|c| c.take()) {
         c.cancel();
+        c.wait_stopped(Duration::from_millis(750));
     }
     if let Some(dir) = RIP_DEST.with_borrow_mut(|d| d.take()) {
         ripper::discard_dir(&dir);
@@ -1079,10 +1169,8 @@ fn start_engine(
         config.set("volume", &s.volume.round().to_string());
         if let Some(ytdlp) = tools::find_ytdlp() {
             log::info!("yt-dlp: {}", ytdlp.display());
-            config.set(
-                "script-opts",
-                &format!("ytdl_hook-ytdl_path={}", ytdlp.display()),
-            );
+            let quoted = player_core::quote_option_value(&ytdlp.to_string_lossy());
+            config.set("script-opts", &format!("ytdl_hook-ytdl_path={quoted}"));
         }
     }
 
@@ -2310,7 +2398,9 @@ fn run_busy<T: Send + 'static>(
 fn use_current_ytdlp(ui: &AppWindow) {
     if let Some(path) = tools::find_ytdlp() {
         with_player(|p| {
-            let opt = format!("ytdl_hook-ytdl_path={}", path.display());
+            // `change-list ... append` takes a single key=value item verbatim
+            // (it does NOT parse `%len%` quoting like `mpv_set_option_string`).
+            let opt = format!("ytdl_hook-ytdl_path={}", path.to_string_lossy());
             report(
                 ui,
                 p.command(&["change-list", "script-opts", "append", &opt]),
@@ -3767,16 +3857,25 @@ fn start_rip_files(ui: &AppWindow, r: RipFiles) {
             );
             match result {
                 Ok(file) => {
-                    let target = free_path(&folder.join(&item.file));
-                    let named = match std::fs::rename(&file, &target) {
-                        Ok(()) => target,
-                        Err(e) => {
-                            log::warn!(
-                                "couldn't rename {} to {}: {e}",
-                                file.display(),
-                                target.display()
-                            );
-                            file
+                    let wanted = folder.join(&item.file);
+                    let target = if file == wanted {
+                        wanted
+                    } else {
+                        free_path(&wanted)
+                    };
+                    let named = if file == target {
+                        file
+                    } else {
+                        match std::fs::rename(&file, &target) {
+                            Ok(()) => target,
+                            Err(e) => {
+                                log::warn!(
+                                    "couldn't rename {} to {}: {e}",
+                                    file.display(),
+                                    target.display()
+                                );
+                                file
+                            }
                         }
                     };
                     log::info!("ripped title {} to {}", item.title.id, named.display());
@@ -4148,6 +4247,7 @@ fn update_ffmpeg(ui: &AppWindow) {
 /// Start a fresh copy of the player (same arguments and environment) and
 /// quit this one.
 fn restart_player() {
+    instance::stop_listening();
     match std::env::current_exe() {
         Ok(exe) => match crate::process::command(exe)
             .args(std::env::args().skip(1))

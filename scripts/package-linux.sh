@@ -69,13 +69,13 @@ export LD_LIBRARY_PATH="$enginedir:$devdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # ---- build ----
 echo "==> building release binary"
 touch apps/desktop/build.rs  # refresh the build month shown in About
-cargo build --release -p super-media-player
+cargo build --release --locked -p super-media-player
 
 # ---- stage the app folder ----
 stage="$root/dist/build"
 app="$stage/super-media-player-$version"
 rm -rf "$stage"
-mkdir -p "$app/lib" "$app/share/applications" "$app/share/icons/hicolor/scalable/apps"
+mkdir -p "$app/lib" "$app/share/applications" "$app/share/icons/hicolor/scalable/apps" "$app/share/metainfo"
 cp target/release/super-media-player "$app/"
 cp -L "$libmpv" "$app/lib/libmpv.so.2"
 # Where each bundled library came from, so a later check can tell when a
@@ -162,7 +162,7 @@ for f in "$app"/lib/*.so*; do
 done
 echo "    bundled $bundled libraries ($(du -sh "$app/lib" | cut -f1))"
 mkdir -p dist
-for p in "${sources[@]}"; do readlink -f "$p"; done | sort -u | xargs sha256sum >dist/bundled-sources.sha256
+for p in "${sources[@]}"; do readlink -f "$p"; done | sort -u | xargs -d '\n' sha256sum >dist/bundled-sources.sha256
 
 # ---- whisper.cpp (scripts/fetch-whisper.sh): subtitles from speech ----
 if [[ -x "$root/.devlibs/whisper/whisper-cli" ]]; then
@@ -202,6 +202,7 @@ fi
 
 cp packaging/linux/super-media-player.desktop "$app/share/applications/"
 cp packaging/linux/super-media-player.svg "$app/share/icons/hicolor/scalable/apps/"
+cp packaging/linux/*.metainfo.xml "$app/share/metainfo/"
 cp README.md "$app/"
 
 # Self-check: every bundled library must resolve without LD_LIBRARY_PATH.
@@ -225,21 +226,34 @@ src="$(cd "$(dirname "$0")" && pwd)"
 dest="$HOME/.local/opt/super-media-player"
 apps="$HOME/.local/share/applications"
 icons="$HOME/.local/share/icons/hicolor/scalable/apps"
+metainfo="$HOME/.local/share/metainfo"
 bin="$HOME/.local/bin"
 if [[ "${1:-}" == "--uninstall" ]]; then
-    rm -rf "$dest" "$apps/super-media-player.desktop" "$icons/super-media-player.svg" "$bin/super-media-player"
+    rm -rf "$dest" "$apps/super-media-player.desktop" "$icons/super-media-player.svg" \
+        "$metainfo/io.github.super_media_player.SuperMediaPlayer.metainfo.xml" \
+        "$bin/super-media-player"
     update-desktop-database "$apps" 2>/dev/null || true
     echo "Super Media Player removed."
     exit 0
 fi
-mkdir -p "$dest" "$apps" "$icons" "$bin"
+mkdir -p "$dest" "$apps" "$icons" "$metainfo" "$bin"
 rm -rf "$dest/milkdrop" "$dest/whisper"
 cp -r "$src/super-media-player" "$src/lib" "$dest/"
 for f in yt-dlp qjs; do [[ -e "$src/$f" ]] && cp "$src/$f" "$dest/"; done
 for d in milkdrop whisper; do [[ -d "$src/$d" ]] && cp -r "$src/$d" "$dest/"; done
 cp "$src/share/icons/hicolor/scalable/apps/super-media-player.svg" "$icons/"
-sed "s|^Exec=super-media-player|Exec=$dest/super-media-player|" \
-    "$src/share/applications/super-media-player.desktop" > "$apps/super-media-player.desktop"
+[[ -d "$src/share/metainfo" ]] && cp "$src/share/metainfo/"*.metainfo.xml "$metainfo/"
+exec_path="${dest//\\/\\\\}"
+exec_path="${exec_path//\"/\\\"}"
+while IFS= read -r line; do
+    if [[ "$line" == "Exec=super-media-player "* ]]; then
+        printf 'Exec="%s/super-media-player" %s\n' "$exec_path" "${line#Exec=super-media-player }"
+    elif [[ "$line" == "Exec=super-media-player" ]]; then
+        printf 'Exec="%s/super-media-player"\n' "$exec_path"
+    else
+        printf '%s\n' "$line"
+    fi
+done < "$src/share/applications/super-media-player.desktop" > "$apps/super-media-player.desktop"
 ln -sf "$dest/super-media-player" "$bin/super-media-player"
 update-desktop-database "$apps" 2>/dev/null || true
 gtk-update-icon-cache -q "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
@@ -255,11 +269,12 @@ echo "==> $tarball ($(du -h "$tarball" | cut -f1))"
 
 # ---- .deb ----
 deb="$stage/deb"
-mkdir -p "$deb/DEBIAN" "$deb/opt/super-media-player" "$deb/usr/bin" "$deb/usr/share"
+mkdir -p "$deb/DEBIAN" "$deb/opt/super-media-player" "$deb/usr/bin" "$deb/usr/share/metainfo"
 cp -r "$app/super-media-player" "$app/lib" "$deb/opt/super-media-player/"
 for f in yt-dlp qjs; do [[ -e "$app/$f" ]] && cp "$app/$f" "$deb/opt/super-media-player/"; done
 for d in milkdrop whisper; do [[ -d "$app/$d" ]] && cp -r "$app/$d" "$deb/opt/super-media-player/"; done
 cp -r "$app/share/applications" "$app/share/icons" "$deb/usr/share/"
+cp packaging/linux/*.metainfo.xml "$deb/usr/share/metainfo/"
 ln -s /opt/super-media-player/super-media-player "$deb/usr/bin/super-media-player"
 
 # Debian package names for the system libraries we rely on.
@@ -304,7 +319,11 @@ if command -v rpmbuild >/dev/null; then
     # Private libraries that come with a public one and carry the build
     # machine's version in their name (libpulsecommon-15.99.so comes with
     # libpulse.so.0) are left out: no other distribution has that name.
-    requires=$(for p in "${system_paths[@]}"; do basename "$p"; done | sort -u |
+    requires=$(for p in "${system_paths[@]}"; do
+        [[ -e "$p" ]] || continue
+        soname=$(readelf -d "$p" 2>/dev/null | sed -nE 's/.*\(SONAME\).*\[([^]]+)\].*/\1/p' | head -1)
+        echo "${soname:-$(basename "$p")}"
+    done | sort -u |
         grep -vE '^(linux-vdso|libpulsecommon-)' | sed 's/$/()(64bit)/' | paste -sd' ')
     rpmversion=${version//-/_}
     cat > "$rpmtop/SPECS/smp.spec" <<EOF
@@ -313,7 +332,7 @@ Version: $rpmversion
 Release: 1
 Summary: Super Media Player (SMP) for video, music, streams and discs
 License: GPL-3.0-or-later
-URL: https://github.com/
+URL: https://github.com/super-media-player/super-media-player
 # Everything but base desktop libraries is in /opt/super-media-player.
 AutoReqProv: no
 Requires: $requires libc.so.6(GLIBC_$glibc)(64bit)
@@ -327,6 +346,7 @@ cp -a "$deb/opt" "$deb/usr" %{buildroot}/
 /usr/bin/super-media-player
 /usr/share/applications/super-media-player.desktop
 /usr/share/icons/hicolor/scalable/apps/super-media-player.svg
+/usr/share/metainfo/io.github.super_media_player.SuperMediaPlayer.metainfo.xml
 EOF
     rpmbuild --quiet -bb --define "_topdir $rpmtop" --define "_build_id_links none" \
         --define "__strip /bin/true" --define "__brp_strip /bin/true" \
@@ -356,8 +376,13 @@ EOF
     chmod 755 "$appdir/AppRun"
     appimage="dist/super-media-player-$version-$arch.AppImage"
     runtime=/usr/local/share/appimage-runtime-$arch
-    ARCH=$arch appimagetool --no-appstream ${SMP_APPIMAGE_RUNTIME:+--runtime-file "$SMP_APPIMAGE_RUNTIME"} \
-        $([[ -z "${SMP_APPIMAGE_RUNTIME:-}" && -e "$runtime" ]] && echo --runtime-file "$runtime") \
+    runtime_args=()
+    if [[ -n "${SMP_APPIMAGE_RUNTIME:-}" ]]; then
+        runtime_args=(--runtime-file "$SMP_APPIMAGE_RUNTIME")
+    elif [[ -e "$runtime" ]]; then
+        runtime_args=(--runtime-file "$runtime")
+    fi
+    ARCH=$arch appimagetool --no-appstream "${runtime_args[@]}" \
         "$appdir" "$appimage" >/dev/null 2>"$stage/appimagetool.log" ||
         { cat "$stage/appimagetool.log" >&2; echo "error: appimagetool failed" >&2; exit 1; }
     echo "==> $appimage ($(du -h "$appimage" | cut -f1))"

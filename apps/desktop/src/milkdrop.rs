@@ -96,21 +96,31 @@ fn preset_dirs() -> Vec<PathBuf> {
 /// and the signal projectM gets here (see the top) is not the real waveform,
 /// so they showed little more than a line on black.
 fn presets() -> &'static [PathBuf] {
+    const MAX_DEPTH: usize = 16;
     static LIST: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| {
         let mut out = Vec::new();
         for dir in preset_dirs() {
-            let mut stack = vec![dir];
-            while let Some(d) = stack.pop() {
+            let mut stack = vec![(dir, 0usize)];
+            while let Some((d, depth)) = stack.pop() {
                 let Ok(rd) = std::fs::read_dir(&d) else {
                     continue;
                 };
                 for e in rd.flatten() {
+                    let Ok(ft) = e.file_type() else {
+                        continue;
+                    };
                     let p = e.path();
                     let name = e.file_name().to_string_lossy().to_lowercase();
-                    if p.is_dir() && !name.contains("transition") && name != "waveform" {
-                        stack.push(p);
-                    } else if name.ends_with(".milk") {
+                    if ft.is_dir()
+                        && depth < MAX_DEPTH
+                        && !name.contains("transition")
+                        && name != "waveform"
+                    {
+                        stack.push((p, depth + 1));
+                    } else if name.ends_with(".milk")
+                        && (ft.is_file() || (ft.is_symlink() && p.is_file()))
+                    {
                         out.push(p);
                     }
                 }
@@ -159,7 +169,10 @@ pub fn next_preset() {
 /// The meter's latest levels (0..1 per band; None while silent or paused).
 pub fn set_levels(levels: Option<&[f32]>) {
     FEED.with_borrow_mut(|f| match levels {
-        Some(l) => f.levels = l.to_vec(),
+        Some(l) => {
+            f.levels = l.to_vec();
+            f.phases.resize(l.len(), 0.0);
+        }
         None => f.levels.iter_mut().for_each(|x| *x *= 0.8),
     });
 }
@@ -169,6 +182,9 @@ fn synth(n: usize) -> Vec<f32> {
     const RATE: f64 = 44_100.0;
     FEED.with_borrow_mut(|f| {
         let bands = f.levels.len();
+        if f.phases.len() < bands {
+            f.phases.resize(bands, 0.0);
+        }
         let mut out = vec![0f32; n * 2];
         for i in 0..bands {
             // The meter's band centres: 50 Hz .. 14 kHz, log-spaced.
@@ -201,7 +217,9 @@ const GL_UNSIGNED_BYTE: u32 = 0x1401;
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 const GL_NEAREST: u32 = 0x2600;
 const GL_VIEWPORT: u32 = 0x0BA2;
+const GL_SCISSOR_BOX: u32 = 0x0C10;
 const GL_SCISSOR_TEST: u32 = 0x0C11;
+const GL_COLOR_CLEAR_VALUE: u32 = 0x0C22;
 const GL_BLEND: u32 = 0x0BE2;
 const GL_DEPTH_TEST: u32 = 0x0B71;
 const GL_TEXTURE0: u32 = 0x84C0;
@@ -222,6 +240,7 @@ struct Gl {
     fb_tex: unsafe extern "C" fn(u32, u32, u32, u32, i32),
     viewport: unsafe extern "C" fn(i32, i32, i32, i32),
     get_integerv: unsafe extern "C" fn(u32, *mut i32),
+    get_floatv: unsafe extern "C" fn(u32, *mut f32),
     is_enabled: unsafe extern "C" fn(u32) -> u8,
     enable: unsafe extern "C" fn(u32),
     disable: unsafe extern "C" fn(u32),
@@ -252,6 +271,7 @@ impl Gl {
                 fb_tex: f(get(c"glFramebufferTexture2D"))?,
                 viewport: f(get(c"glViewport"))?,
                 get_integerv: f(get(c"glGetIntegerv"))?,
+                get_floatv: f(get(c"glGetFloatv"))?,
                 is_enabled: f(get(c"glIsEnabled"))?,
                 enable: f(get(c"glEnable"))?,
                 disable: f(get(c"glDisable"))?,
@@ -315,7 +335,7 @@ impl Renderer {
             tex: 0,
             tex_size: (0, 0),
             last_frame: Instant::now(),
-            changed: Instant::now() - Duration::from_secs(3600),
+            changed: Instant::now(),
             rng: seed,
         };
         r.pick_preset(false);
@@ -330,7 +350,14 @@ impl Renderer {
         self.rng ^= self.rng << 17;
         let p = &list[(self.rng % list.len() as u64) as usize];
         log::debug!("MilkDrop preset: {}", p.display());
-        if let Ok(c) = CString::new(p.to_string_lossy().as_bytes()) {
+        #[cfg(unix)]
+        let c = {
+            use std::os::unix::ffi::OsStrExt;
+            CString::new(p.as_os_str().as_bytes())
+        };
+        #[cfg(not(unix))]
+        let c = CString::new(p.to_string_lossy().as_bytes());
+        if let Ok(c) = c {
             unsafe { (self.lib.load_preset)(self.handle, c.as_ptr(), smooth) };
         }
         self.changed = Instant::now();
@@ -423,13 +450,26 @@ impl Renderer {
             (g.bind_fb)(GL_READ_FRAMEBUFFER, 0);
             (g.bind_fb)(GL_DRAW_FRAMEBUFFER, self.fbo);
             (g.blit)(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            // Clear the corner (Slint cleared it before; projectM drew there).
-            (g.bind_fb)(GL_FRAMEBUFFER, 0);
-            (g.enable)(GL_SCISSOR_TEST);
-            (g.scissor)(0, 0, w, h);
-            (g.clear_color)(0.0, 0.0, 0.0, 0.0);
-            (g.clear)(GL_COLOR_BUFFER_BIT);
-            (g.disable)(GL_SCISSOR_TEST);
+            if target == 0 {
+                // Clear the corner (Slint cleared it before; projectM drew there).
+                let mut prev_clear = [0.0f32; 4];
+                let mut prev_scissor = [0i32; 4];
+                (g.get_floatv)(GL_COLOR_CLEAR_VALUE, prev_clear.as_mut_ptr());
+                (g.get_integerv)(GL_SCISSOR_BOX, prev_scissor.as_mut_ptr());
+                (g.bind_fb)(GL_FRAMEBUFFER, 0);
+                (g.enable)(GL_SCISSOR_TEST);
+                (g.scissor)(0, 0, w, h);
+                (g.clear_color)(0.0, 0.0, 0.0, 0.0);
+                (g.clear)(GL_COLOR_BUFFER_BIT);
+                (g.disable)(GL_SCISSOR_TEST);
+                (g.scissor)(
+                    prev_scissor[0],
+                    prev_scissor[1],
+                    prev_scissor[2],
+                    prev_scissor[3],
+                );
+                (g.clear_color)(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
+            }
             (g.bind_fb)(GL_READ_FRAMEBUFFER, self.fbo);
             (g.bind_fb)(GL_DRAW_FRAMEBUFFER, target);
             (g.blit)(

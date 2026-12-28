@@ -43,17 +43,24 @@ pub fn resized(player: &Rc<Player>) {
         drag && s.saved.is_none()
     });
     if start {
-        let saved = FAST
-            .iter()
-            .filter_map(|(k, _)| Some((*k, player.get_string(k)?)))
-            .collect();
-        for (k, v) in FAST {
+        let mut saved = Vec::new();
+        for &(k, v) in FAST {
+            let Some(prev) = player.get_string(k) else {
+                continue;
+            };
+            if prev == v {
+                continue;
+            }
             if let Err(e) = player.set_string(k, v) {
                 log::debug!("{k}: {e}");
+            } else {
+                saved.push((k, prev));
             }
         }
         log::debug!("window resizing: fast scaling, was {saved:?}");
-        STATE.with_borrow_mut(|s| s.saved = Some(saved));
+        if !saved.is_empty() {
+            STATE.with_borrow_mut(|s| s.saved = Some(saved));
+        }
     }
     STATE.with_borrow(|s| {
         if s.saved.is_some() {

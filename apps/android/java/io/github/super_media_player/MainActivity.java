@@ -18,6 +18,7 @@ import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.media.AudioManager;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -61,6 +62,7 @@ public class MainActivity extends NativeActivity {
     private static final int PICK = 1;
     private static final int ALLOW_VIDEOS = 2;
     private static final int PICK_SUBTITLES = 3;
+    private static final int ALLOW_NOTIFICATIONS = 4;
 
     // May the app see the phone's videos? (src/app.rs has the same numbers.)
     private static final int NONE = 0;
@@ -77,10 +79,11 @@ public class MainActivity extends NativeActivity {
     }
 
     /**
-     * Hand something to play to the app (src/platform.rs). The key tells it apart from others;
-     * the id is its number in the list of videos, or NO_ID.
+     * Hand something to play to the app (src/platform.rs). Either `fd` is an open file descriptor
+     * (>= 0) or `url` is a web address. The key tells it apart from others; the id is its number in
+     * the list of videos, or NO_ID.
      */
-    private static native void opened(String url, String name, String key, long id);
+    private static native void opened(int fd, String url, String name, String key, long id);
 
     /** Hand over the text of a playlist file. */
     private static native void playlist(String name, String text);
@@ -133,6 +136,9 @@ public class MainActivity extends NativeActivity {
     private boolean stopped;
     /** Our own file picker or the settings are in front: not a reason to float. */
     private boolean busyElsewhere;
+    private boolean askedNotifications;
+    private final Object multicastGuard = new Object();
+    private WifiManager.MulticastLock multicastLock;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -176,6 +182,7 @@ public class MainActivity extends NativeActivity {
     protected void onDestroy() {
         // The process ends with the window (src/lib.rs). Android would start
         // a service that is still there again, with nothing to play.
+        setMulticast(false);
         stopService(new Intent(this, PlaybackService.class));
         super.onDestroy();
     }
@@ -198,7 +205,7 @@ public class MainActivity extends NativeActivity {
                 String before = text.substring(0, link.start());
                 boolean named = link.end() == text.length() && before.endsWith("\n")
                         && before.trim().indexOf('\n') < 0;
-                opened(link.group(), named ? before.trim() : "", link.group(), NO_ID);
+                opened(-1, link.group(), named ? before.trim() : "", link.group(), NO_ID);
             }
         }
     }
@@ -237,6 +244,7 @@ public class MainActivity extends NativeActivity {
             try {
                 startActivityForResult(intent, request);
             } catch (ActivityNotFoundException e) {
+                busyElsewhere = false;
                 Log.e(TAG, "no file picker", e);
                 if (request == PICK_SUBTITLES) {
                     subtitles("", null);
@@ -267,6 +275,7 @@ public class MainActivity extends NativeActivity {
     /** Called from Rust: ask to see the phone's videos, or more of them. */
     public void allowVideos() {
         runOnUiThread(() -> {
+            busyElsewhere = true;
             askedAt = SystemClock.elapsedRealtime();
             explained = shouldShowRequestPermissionRationale(videoPermission());
             requestPermissions(Build.VERSION.SDK_INT >= 34
@@ -279,6 +288,10 @@ public class MainActivity extends NativeActivity {
     @Override
     public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
+        if (request == ALLOW_NOTIFICATIONS) {
+            busyElsewhere = false;
+            return;
+        }
         if (request != ALLOW_VIDEOS) {
             return;
         }
@@ -288,8 +301,16 @@ public class MainActivity extends NativeActivity {
         boolean atOnce = SystemClock.elapsedRealtime() - askedAt < 400;
         if (access() == NONE && atOnce && !explained
                 && !shouldShowRequestPermissionRationale(videoPermission())) {
-            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", getPackageName(), null)));
+            busyElsewhere = true;
+            try {
+                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", getPackageName(), null)));
+            } catch (ActivityNotFoundException e) {
+                busyElsewhere = false;
+                Log.w(TAG, "no settings screen", e);
+            }
+        } else {
+            busyElsewhere = false;
         }
     }
 
@@ -329,26 +350,45 @@ public class MainActivity extends NativeActivity {
     /** Called from Rust; the answer is thumbnail(). */
     public void loadThumbnail(long id) {
         thumbnails.execute(() -> {
+            Bitmap raw = null;
             Bitmap picture = null;
+            int width = 0;
+            int height = 0;
+            byte[] pixels = new byte[0];
             try {
-                picture = Build.VERSION.SDK_INT >= 29
+                raw = Build.VERSION.SDK_INT >= 29
                         ? getContentResolver().loadThumbnail(
                                 ContentUris.withAppendedId(VIDEOS, id), THUMBNAIL, null)
                         : MediaStore.Video.Thumbnails.getThumbnail(getContentResolver(), id,
                                 MediaStore.Video.Thumbnails.MINI_KIND, null);
-                if (picture != null && picture.getConfig() != Bitmap.Config.ARGB_8888) {
-                    picture = picture.copy(Bitmap.Config.ARGB_8888, false);
+                if (raw != null) {
+                    if (raw.getConfig() != Bitmap.Config.ARGB_8888) {
+                        picture = raw.copy(Bitmap.Config.ARGB_8888, false);
+                    } else {
+                        picture = raw;
+                        raw = null;
+                    }
+                }
+                if (picture != null) {
+                    pixels = new byte[picture.getByteCount()];
+                    picture.copyPixelsToBuffer(ByteBuffer.wrap(pixels));
+                    width = picture.getWidth();
+                    height = picture.getHeight();
                 }
             } catch (Exception e) {
                 Log.i(TAG, "no picture of video " + id + ": " + e);
+                width = 0;
+                height = 0;
+                pixels = new byte[0];
+            } finally {
+                if (raw != null && !raw.isRecycled()) {
+                    raw.recycle();
+                }
+                if (picture != null && !picture.isRecycled()) {
+                    picture.recycle();
+                }
             }
-            if (picture == null) {
-                thumbnail(id, 0, 0, new byte[0]);
-                return;
-            }
-            byte[] pixels = new byte[picture.getByteCount()];
-            picture.copyPixelsToBuffer(ByteBuffer.wrap(pixels));
-            thumbnail(id, picture.getWidth(), picture.getHeight(), pixels);
+            thumbnail(id, width, height, pixels);
         });
     }
 
@@ -387,9 +427,12 @@ public class MainActivity extends NativeActivity {
     /** Called from Rust: whether leaving the app leaves a small window. The picture's size. */
     public void setFloating(boolean allowed, int width, int height) {
         runOnUiThread(() -> {
-            mayFloat = allowed
-                    && getPackageManager().hasSystemFeature(
-                            PackageManager.FEATURE_PICTURE_IN_PICTURE);
+            boolean supported = getPackageManager().hasSystemFeature(
+                    PackageManager.FEATURE_PICTURE_IN_PICTURE);
+            mayFloat = allowed && supported;
+            if (!supported) {
+                return;
+            }
             PictureInPictureParams.Builder params = new PictureInPictureParams.Builder();
             if (width > 0 && height > 0) {
                 // Android takes nothing wider or narrower.
@@ -446,8 +489,23 @@ public class MainActivity extends NativeActivity {
             return;
         }
         String scheme = uri.getScheme();
-        if ("http".equals(scheme) || "https".equals(scheme)) {
-            opened(uri.toString(), "", uri.toString(), NO_ID);
+        String lower = scheme == null ? "" : scheme.toLowerCase(Locale.ROOT);
+        if ("http".equals(lower) || "https".equals(lower)) {
+            opened(-1, uri.toString(), "", uri.toString(), NO_ID);
+            return;
+        }
+        if (!"content".equals(lower)) {
+            Log.w(TAG, "rejected URI scheme: " + scheme);
+            opened(-1, "", "", "", NO_ID);
+            return;
+        }
+        String pkg = getPackageName();
+        String authority = uri.getAuthority();
+        String host = uri.getHost();
+        if ((authority != null && authority.startsWith(pkg))
+                || (host != null && host.startsWith(pkg))) {
+            Log.w(TAG, "rejected internal content URI");
+            opened(-1, "", "", "", NO_ID);
             return;
         }
         // Files in the cloud are fetched here: not on the window's thread.
@@ -457,6 +515,11 @@ public class MainActivity extends NativeActivity {
                 Matcher list = PLAYLIST.matcher(name);
                 if (list.matches() || isPlaylist(getContentResolver().getType(uri))) {
                     try (InputStream in = getContentResolver().openInputStream(uri)) {
+                        if (in == null) {
+                            Log.e(TAG, "can't read playlist stream");
+                            opened(-1, "", "", "", NO_ID);
+                            return;
+                        }
                         byte[] text = readAll(in, MOST_PLAYLIST);
                         playlist(list.matches() ? list.group(1) : name,
                                 new String(text, StandardCharsets.UTF_8));
@@ -464,14 +527,16 @@ public class MainActivity extends NativeActivity {
                     return;
                 }
                 ParcelFileDescriptor file = getContentResolver().openFileDescriptor(uri, "r");
-                if (file != null) {
-                    String key = name + " " + file.getStatSize();
-                    // mpv closes it.
-                    opened("fdclose://" + file.detachFd(), name, key, id);
+                if (file == null) {
+                    opened(-1, "", "", "", NO_ID);
+                    return;
                 }
+                String key = name + " " + file.getStatSize();
+                // mpv closes it.
+                opened(file.detachFd(), "", name, key, id);
             } catch (Exception e) {
                 Log.e(TAG, "can't open the file", e);
-                opened("", "", "", NO_ID);
+                opened(-1, "", "", "", NO_ID);
             }
         }, "open-file").start();
     }
@@ -499,9 +564,45 @@ public class MainActivity extends NativeActivity {
             boolean open, boolean playing, long position, long duration, String title,
             String from, boolean online, boolean live, boolean next, boolean previous,
             float speed, String away, int volume) {
-        runOnUiThread(() -> PlaybackService.update(
-                getApplicationContext(), open, playing, position, duration, title, from, online,
-                live, next, previous, speed, away, volume));
+        runOnUiThread(() -> {
+            if (open && Build.VERSION.SDK_INT >= 33 && !askedNotifications
+                    && !allowed(Manifest.permission.POST_NOTIFICATIONS)) {
+                askedNotifications = true;
+                busyElsewhere = true;
+                requestPermissions(
+                        new String[] {Manifest.permission.POST_NOTIFICATIONS},
+                        ALLOW_NOTIFICATIONS);
+            }
+            PlaybackService.update(
+                    getApplicationContext(), open, playing, position, duration, title, from, online,
+                    live, next, previous, speed, away, volume);
+        });
+    }
+
+    /** Called from Rust: hold or release a multicast lock for cast discovery. */
+    public void setMulticast(boolean hold) {
+        synchronized (multicastGuard) {
+            if (hold) {
+                if (multicastLock == null) {
+                    WifiManager wifi = getApplicationContext()
+                            .getSystemService(WifiManager.class);
+                    if (wifi == null) {
+                        return;
+                    }
+                    multicastLock = wifi.createMulticastLock("smp:cast");
+                    multicastLock.setReferenceCounted(false);
+                }
+                if (!multicastLock.isHeld()) {
+                    try {
+                        multicastLock.acquire();
+                    } catch (SecurityException e) {
+                        Log.w(TAG, "no multicast lock", e);
+                    }
+                }
+            } else if (multicastLock != null && multicastLock.isHeld()) {
+                multicastLock.release();
+            }
+        }
     }
 
     /**
@@ -511,11 +612,18 @@ public class MainActivity extends NativeActivity {
     public String fetch(String url, String agent) {
         HttpURLConnection web = null;
         try {
-            web = (HttpURLConnection) new URL(url).openConnection();
+            URL parsed = new URL(url);
+            if (!"https".equalsIgnoreCase(parsed.getProtocol())) {
+                return "-only https is allowed";
+            }
+            web = (HttpURLConnection) parsed.openConnection();
             web.setConnectTimeout(8_000);
             web.setReadTimeout(15_000);
             web.setRequestProperty("User-Agent", agent);
             int status = web.getResponseCode();
+            if (!"https".equalsIgnoreCase(web.getURL().getProtocol())) {
+                return "-redirected off https";
+            }
             if (status != HttpURLConnection.HTTP_OK) {
                 return "-status " + status;
             }
@@ -565,16 +673,19 @@ public class MainActivity extends NativeActivity {
                 return "";
             }
             delete(to);
-            String inside = to.getCanonicalPath() + File.separator;
+            String toCanonical = to.getCanonicalPath();
+            String inside = toCanonical + File.separator;
             byte[] part = new byte[65_536];
             try (ZipInputStream zip = new ZipInputStream(getAssets().open(name + ".zip"))) {
                 for (ZipEntry e = zip.getNextEntry(); e != null; e = zip.getNextEntry()) {
                     File file = new File(to, e.getName());
-                    if (!file.getCanonicalPath().startsWith(inside) && !e.isDirectory()) {
+                    String canonical = file.getCanonicalPath();
+                    if (!canonical.startsWith(inside)
+                            && !(e.isDirectory() && canonical.equals(toCanonical))) {
                         return "bad name " + e.getName();
                     }
                     File parent = e.isDirectory() ? file : file.getParentFile();
-                    if (!parent.isDirectory() && !parent.mkdirs()) {
+                    if (parent == null || (!parent.isDirectory() && !parent.mkdirs())) {
                         return "can't make " + parent;
                     }
                     if (e.isDirectory()) {
@@ -638,6 +749,7 @@ public class MainActivity extends NativeActivity {
                         .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new ComponentName[] {
                             new ComponentName(this, MainActivity.class)}));
             } catch (RuntimeException e) {
+                busyElsewhere = false;
                 Log.e(TAG, "can't share", e);
             }
         });
@@ -663,17 +775,35 @@ public class MainActivity extends NativeActivity {
     public String shareFile(String path, String name) {
         try {
             File folder = ShareProvider.folder(this);
-            delete(folder);
-            File from = new File(path);
-            File copy = new File(folder, from.getName());
-            if (!folder.mkdirs()) {
+            if (!folder.isDirectory() && !folder.mkdirs()) {
                 return "no folder";
             }
+            File from = new File(path);
+            File copy = new File(folder, from.getName());
             Files.copy(from.toPath(), copy.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            String kept = copy.getName();
+            lister.execute(() -> pruneOldShares(folder, kept));
             send(file(ShareProvider.address(this, copy), ShareProvider.TYPE, name), name);
             return "";
         } catch (IOException | RuntimeException e) {
             return e.toString();
+        }
+    }
+
+    private static void pruneOldShares(File folder, String kept) {
+        File[] files = folder.listFiles();
+        if (files == null) {
+            return;
+        }
+        long cutoff = System.currentTimeMillis() - 3_600_000L;
+        for (File f : files) {
+            if (!f.getName().equals(kept) && f.lastModified() < cutoff) {
+                try {
+                    delete(f);
+                } catch (IOException e) {
+                    Log.w(TAG, "can't prune old share " + f.getName(), e);
+                }
+            }
         }
     }
 
@@ -695,11 +825,19 @@ public class MainActivity extends NativeActivity {
                         Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER).setData(Uri.parse(url)));
             } catch (RuntimeException e) {
                 Log.w(TAG, "no browser, asking for another app: " + e);
-                // Android says so when there is none.
-                startActivity(Intent.createChooser(
-                        new Intent(Intent.ACTION_VIEW, Uri.parse(url)), null)
-                        .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
-                                new ComponentName[] {getComponentName()}));
+                try {
+                    // Android says so when there is none.
+                    startActivity(Intent.createChooser(
+                            new Intent(Intent.ACTION_VIEW, Uri.parse(url)), null)
+                            .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
+                                    new ComponentName[] {getComponentName()}));
+                } catch (ActivityNotFoundException e2) {
+                    busyElsewhere = false;
+                    Log.e(TAG, "no app for link", e2);
+                } catch (RuntimeException e2) {
+                    busyElsewhere = false;
+                    Log.e(TAG, "can't open link", e2);
+                }
             }
         });
         return "";
@@ -717,6 +855,9 @@ public class MainActivity extends NativeActivity {
     /** Called from Rust: set the phone's volume (0 to 1) unless negative. The volume now. */
     public float volume(float to) {
         AudioManager audio = getSystemService(AudioManager.class);
+        if (audio == null) {
+            return to >= 0 ? to : 1.0f;
+        }
         int stream = AudioManager.STREAM_MUSIC;
         int most = Math.max(1, audio.getStreamMaxVolume(stream));
         int step = Math.round(to * most);

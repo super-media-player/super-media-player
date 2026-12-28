@@ -90,12 +90,18 @@ fn to_text(entries: &[(Pace, String)]) -> String {
 }
 
 /// Where a file is from: a podcast's show, a folder, a site, a kind of disc.
-fn place(path: &str, shows: &HashMap<String, String>) -> String {
-    if let Some(feed) = shows.get(path) {
-        return format!("show:{feed}");
+fn place(mut path: &str, shows: &HashMap<String, String>) -> String {
+    loop {
+        if let Some(feed) = shows.get(path) {
+            return format!("show:{feed}");
+        }
+        if let Some(p) = path.strip_prefix("file://") {
+            path = p;
+            continue;
+        }
+        break;
     }
     match path.split_once("://") {
-        Some(("file", p)) => place(p, shows),
         Some((scheme, rest)) if scheme.starts_with("http") => {
             format!(
                 "site:{}",
@@ -122,7 +128,9 @@ fn place(path: &str, shows: &HashMap<String, String>) -> String {
 fn can_remember(path: &str, place: &str) -> bool {
     !path.is_empty()
         && path.len() <= MAX_KEY
+        && place.len() <= MAX_KEY
         && !path.contains(['\t', '\n', '\r'])
+        && !place.contains(['\t', '\n', '\r'])
         && !place.starts_with("disc:")
 }
 
@@ -163,12 +171,8 @@ impl Store {
 
     fn save(&self) {
         let Some(path) = file() else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = path.with_extension("tsv.tmp");
         if let Err(e) =
-            std::fs::write(&tmp, to_text(&self.entries)).and_then(|()| std::fs::rename(&tmp, &path))
+            crate::process::atomic_write(&path, to_text(&self.entries).as_bytes(), false)
         {
             log::warn!("could not save playing speeds: {e}");
         }
@@ -177,7 +181,7 @@ impl Store {
 
 /// `url` is an episode of the podcast with this feed.
 pub fn episode_of(url: &str, feed: &str) {
-    if !feed.is_empty() {
+    if !feed.is_empty() && feed.len() <= MAX_KEY && !feed.contains(['\t', '\n', '\r']) {
         STORE.with_borrow_mut(|s| s.shows.insert(url.to_owned(), feed.to_owned()));
     }
 }

@@ -21,7 +21,9 @@ const KEEP: usize = 220;
 const COVER: u32 = 240;
 const FRAME: u32 = 320;
 /// Largest picture decoded (a hostile file could claim any size).
-const MAX_SIDE: u32 = 12_000;
+const MAX_SIDE: u32 = 6_000;
+const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+const MAX_EMBEDDED_BYTES: usize = 40 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
@@ -88,7 +90,8 @@ struct Store {
     asked: HashSet<Key>,
     /// Told (on the UI thread) when a picture arrives.
     arrived: Option<Arrived>,
-    started: bool,
+    covers_started: bool,
+    frames_started: bool,
 }
 
 thread_local! {
@@ -107,10 +110,11 @@ pub fn get(key: &Key) -> Option<Image> {
             return found.clone();
         }
         if s.asked.insert(key.clone()) {
-            if !s.started {
-                s.started = true;
-                start("library-covers", &COVERS);
-                start("library-frames", &FRAMES);
+            if !s.covers_started {
+                s.covers_started = start("library-covers", &COVERS);
+            }
+            if !s.frames_started {
+                s.frames_started = start("library-frames", &FRAMES);
             }
             if matches!(key, Key::Video(_)) {
                 &FRAMES
@@ -134,7 +138,7 @@ pub fn clear() {
     });
 }
 
-fn start(name: &str, queue: &'static Queue) {
+fn start(name: &str, queue: &'static Queue) -> bool {
     let spawned = std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
@@ -147,8 +151,12 @@ fn start(name: &str, queue: &'static Queue) {
                 let _ = slint::invoke_from_event_loop(move || deliver(key, pixels));
             }
         });
-    if let Err(e) = spawned {
-        log::warn!("{name}: {e}");
+    match spawned {
+        Ok(_) => true,
+        Err(e) => {
+            log::warn!("{name}: {e}");
+            false
+        }
     }
 }
 
@@ -171,7 +179,7 @@ fn deliver(key: Key, pixels: Option<Pixels>) {
     }
 }
 
-/// Let playback go first (Linux: the nice value of this thread alone).
+/// Let playback go first on Linux, macOS, and Windows.
 pub fn low_priority() {
     #[cfg(target_os = "linux")]
     {
@@ -182,16 +190,43 @@ pub fn low_priority() {
         // which on Linux is the calling thread.
         unsafe { setpriority(0, 0, 15) };
     }
+    #[cfg(target_os = "macos")]
+    {
+        const QOS_CLASS_UTILITY: u32 = 0x11;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        // SAFETY: standard macOS libSystem QoS hint for the calling thread.
+        unsafe {
+            pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        }
+    }
+    #[cfg(windows)]
+    {
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(hThread: *mut std::ffi::c_void, nPriority: i32) -> i32;
+        }
+        // SAFETY: standard Kernel32 API lowering the calling thread's priority.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
 }
 
 // ---- on the threads ----
 
-fn stamp(path: &str) -> u64 {
+fn stamp_path(path: &Path) -> u64 {
     std::fs::metadata(path)
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs())
+}
+
+fn stamp(path: &str) -> u64 {
+    stamp_path(Path::new(path))
 }
 
 /// The small copy's file, named after what it shows and its time, so a
@@ -200,7 +235,12 @@ fn cache_file(key: &Key) -> Option<PathBuf> {
     use sha2::{Digest, Sha256};
     let text = match key {
         Key::Cover(p) => format!("cover\n{p}\n{}", stamp(p)),
-        Key::Artist { name, path, online } => format!("artist\n{name}\n{path}\n{online}"),
+        Key::Artist { name, path, online } => {
+            let local = crate::artist::find_local(path)
+                .map(|p| format!("{}\n{}", p.to_string_lossy(), stamp_path(&p)))
+                .unwrap_or_default();
+            format!("artist\n{name}\n{path}\n{online}\n{local}")
+        }
         Key::Video(p) => format!("video\n{p}\n{}", stamp(p)),
     };
     let hash = Sha256::digest(text.as_bytes());
@@ -234,19 +274,21 @@ fn load(key: &Key) -> Option<Pixels> {
     if !there {
         return None;
     }
+    crate::artist::begin_lookup();
     let img = match key {
         Key::Cover(p) => cover(p).map(|i| i.thumbnail(COVER, COVER)),
         Key::Artist { name, path, online } => artist(name, path, *online)
             .map(|i| i.resize_to_fill(COVER, COVER, image::imageops::FilterType::Triangle)),
         Key::Video(p) => frame(p),
     };
-    if let Some(file) = cache {
+    let transient_miss = img.is_none()
+        && matches!(key, Key::Artist { online: true, .. })
+        && crate::artist::lookup_failed();
+    if !transient_miss
+        && let Some(file) = cache
+    {
         let bytes = img.as_ref().and_then(encode).unwrap_or_default();
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let tmp = file.with_extension("tmp");
-        let _ = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &file));
+        let _ = crate::process::atomic_write(&file, &bytes, false);
     }
     img.map(|i| pixels(&i.to_rgba8()))
 }
@@ -258,6 +300,7 @@ fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
     reader.limits(limits);
     reader.decode().ok()
 }
@@ -293,7 +336,10 @@ fn cover(path: &str) -> Option<image::DynamicImage> {
             .iter()
             .find(|p| p.pic_type() == lofty::picture::PictureType::CoverFront)
             .or_else(|| pics.first());
-        if let Some(img) = front.and_then(|p| decode(p.data())) {
+        if let Some(img) = front
+            .filter(|p| p.data().len() <= MAX_EMBEDDED_BYTES)
+            .and_then(|p| decode(p.data()))
+        {
             return Some(img);
         }
     }

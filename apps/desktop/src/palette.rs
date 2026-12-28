@@ -438,6 +438,7 @@ const MAX_SHOWN: usize = 60;
 /// How well `query` matches `text` (higher is better), or None. Every
 /// letter of the query must appear in order.
 fn score(query: &str, text: &str) -> Option<i32> {
+    let query = query.trim();
     if query.is_empty() {
         return Some(0);
     }
@@ -477,6 +478,7 @@ pub fn entries(
     playlist: &[String],
     scripts: &[(String, String, String)],
 ) -> Vec<PaletteItem> {
+    let query = query.trim();
     let mut scored: Vec<(i32, PaletteItem)> = ACTIONS
         .iter()
         .filter_map(|(id, title, keys, shortcut)| {

@@ -164,25 +164,50 @@ impl Cards {
         }
     }
 
-    fn arrived(&self, key: &Key) {
-        let rows: Vec<usize> = {
-            let mut list = self.list.borrow_mut();
+    fn arrived(&self, key: &Key, ui: &AppWindow) {
+        let (rows, need_duration): (Vec<usize>, bool) = {
+            let list = self.list.borrow();
             let rows: Vec<usize> = list
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| c.art.as_ref() == Some(key))
                 .map(|(i, _)| i)
                 .collect();
-            // Making a video's picture also measured it.
-            if let Key::Video(path) = key
-                && rows.iter().any(|i| list[*i].corner.is_empty())
-                && let Some(d) = Db::open().ok().and_then(|db| db.duration(path))
-            {
-                for i in &rows {
-                    set_duration(&mut list[*i], d);
+            let need = matches!(key, Key::Video(_))
+                && rows.iter().any(|i| list[*i].corner.is_empty());
+            (rows, need)
+        };
+        for i in rows {
+            self.notify.row_changed(i);
+        }
+        // Making a video's picture also measured it: read its duration off the UI thread.
+        if need_duration && let Key::Video(path) = key {
+            let path = path.clone();
+            let key = key.clone();
+            let weak = ui.as_weak();
+            std::thread::spawn(move || {
+                let Some(d) = Db::open().ok().and_then(|db| db.duration(&path)) else {
+                    return;
+                };
+                let _ = weak.upgrade_in_event_loop(move |_| {
+                    let cards = VIEW.with_borrow(|v| v.cards.clone());
+                    cards.apply_duration(&key, d);
+                });
+            });
+        }
+    }
+
+    fn apply_duration(&self, key: &Key, d: f64) {
+        let rows: Vec<usize> = {
+            let mut list = self.list.borrow_mut();
+            let mut changed = Vec::new();
+            for (i, c) in list.iter_mut().enumerate() {
+                if c.art.as_ref() == Some(key) && c.corner.is_empty() {
+                    set_duration(c, d);
+                    changed.push(i);
                 }
             }
-            rows
+            changed
         };
         for i in rows {
             self.notify.row_changed(i);
@@ -470,7 +495,7 @@ fn file_key(path: &str, video: bool) -> Key {
 }
 
 fn folder_card(g: &Group, page: Page, shape: i32) -> Card {
-    let (songs, videos) = ((g.items - g.videos) as usize, g.videos as usize);
+    let (songs, videos) = (g.items.saturating_sub(g.videos) as usize, g.videos as usize);
     let count = join(&[
         if songs > 0 {
             plural(songs, "song", "songs")
@@ -727,11 +752,7 @@ fn build(
         }
         Page::Album(key) => {
             let songs = db.tracks(&Pick::Album(key.clone()), sort)?;
-            let album = db
-                .albums(&Albums::All, Sort::Name)?
-                .into_iter()
-                .find(|a| a.key == *key)
-                .unwrap_or_default();
+            let album = db.album(key)?.unwrap_or_default();
             b.title = album.name.clone();
             b.subtitle = join(&[
                 album.artist.clone(),
@@ -749,11 +770,7 @@ fn build(
         Page::Artist(key) => {
             let songs = db.tracks(&Pick::Artist(key.clone()), Sort::Name)?;
             let albums = db.albums(&Albums::Artist(key.clone()), Sort::Year)?;
-            let g = db
-                .artists(None)?
-                .into_iter()
-                .find(|g| g.key == *key)
-                .unwrap_or_default();
+            let g = db.artist(key)?.unwrap_or_default();
             b.title = g.name.clone();
             b.subtitle = join(&[
                 if albums.is_empty() {
@@ -1063,20 +1080,23 @@ fn shuffled(mut list: Vec<String>) -> Vec<String> {
     list
 }
 
-/// Play, shuffle or queue all of `page`.
-fn play_page(ui: &AppWindow, player: &Player, page: &Page, how: &str) {
-    let files = match Db::open().and_then(|db| playable(&db, page, sort_of(page))) {
-        Ok(f) => f,
-        Err(e) => {
-            ui.set_toast(e.into());
-            return;
-        }
-    };
-    match how {
-        "add" => crate::open_inputs(ui, files.into_iter().map(input).collect(), true),
-        "shuffle" => play_first(ui, player, shuffled(files)),
-        _ => play_first(ui, player, files),
-    }
+/// Play, shuffle or queue all of `page` (queries SQLite off the UI thread).
+fn play_page(ui: &AppWindow, page: &Page, how: &str) {
+    let page = page.clone();
+    let sort = sort_of(&page);
+    let how = how.to_owned();
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let result = Db::open().and_then(|db| playable(&db, &page, sort));
+        let _ = weak.upgrade_in_event_loop(move |ui| match result {
+            Ok(files) => match how.as_str() {
+                "add" => crate::open_inputs(&ui, files.into_iter().map(input).collect(), true),
+                "shuffle" => crate::with_player(|p| play_first(&ui, p, shuffled(files))),
+                _ => crate::with_player(|p| play_first(&ui, p, files)),
+            },
+            Err(e) => ui.set_toast(e.into()),
+        });
+    });
 }
 
 // ---- scanning ----
@@ -1137,44 +1157,29 @@ fn scan(ui: &AppWindow) {
 }
 
 fn add_folders(ui: &AppWindow, dirs: &[PathBuf]) {
-    let result = Db::open().and_then(|db| dirs.iter().try_for_each(|d| db.add_folder(d)));
-    if let Err(e) = result {
-        ui.set_media_status(e.into());
-        return;
-    }
-    load(ui, None);
-    scan(ui);
+    let dirs = dirs.to_vec();
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let result = Db::open().and_then(|db| dirs.iter().try_for_each(|d| db.add_folder(d)));
+        let _ = weak.upgrade_in_event_loop(move |ui| match result {
+            Ok(()) => {
+                load(&ui, None);
+                scan(&ui);
+            }
+            Err(e) => ui.set_media_status(e.into()),
+        });
+    });
 }
 
 /// The user's Music and Videos folders, those that exist.
 fn default_folders() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    let Some(home) = home else { return Vec::new() };
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
-    let text = std::fs::read_to_string(config.join("user-dirs.dirs")).unwrap_or_default();
-    [("XDG_MUSIC_DIR", "Music"), ("XDG_VIDEOS_DIR", "Videos")]
+    let home = crate::process::home_dir();
+    [crate::process::music_dir(), crate::process::videos_dir()]
         .into_iter()
-        .map(|(key, name)| user_dir(&text, key, &home).unwrap_or_else(|| home.join(name)))
+        .flatten()
         // An unset folder is the home folder itself: not all of that.
-        .filter(|d| d.is_dir() && *d != home)
+        .filter(|d| d.is_dir() && home.as_ref() != Some(d))
         .collect()
-}
-
-/// `XDG_MUSIC_DIR="$HOME/Music"` in user-dirs.dirs.
-fn user_dir(text: &str, key: &str, home: &Path) -> Option<PathBuf> {
-    let value = text
-        .lines()
-        .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))?;
-    let value = value.trim().trim_matches('"');
-    let dir = match value.strip_prefix("$HOME") {
-        Some(rest) => home.join(rest.trim_start_matches('/')),
-        None => PathBuf::from(value),
-    };
-    dir.is_absolute().then_some(dir)
 }
 
 // ---- callbacks ----
@@ -1194,7 +1199,7 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Setting
     art::on_arrival(move |key| {
         let Some(ui) = weak.upgrade() else { return };
         let (cards, head) = VIEW.with_borrow(|v| (v.cards.clone(), v.built.head.clone()));
-        cards.arrived(key);
+        cards.arrived(key, &ui);
         if let Some(h) = head.filter(|h| h.art.as_ref() == Some(key)) {
             ui.set_media_head(card_to_ui(&h));
         }
@@ -1205,12 +1210,20 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Setting
             v.online = settings.borrow().artist_image_online;
             v.last_scan.is_none_or(|t| t.elapsed() > RESCAN_AFTER)
         });
-        if due
-            && Db::open()
-                .and_then(|db| db.folders())
-                .is_ok_and(|f| !f.is_empty())
-        {
-            scan(&ui);
+        if due {
+            let weak = ui.as_weak();
+            std::thread::spawn(move || {
+                let has_folders = Db::open()
+                    .and_then(|db| db.folders())
+                    .is_ok_and(|f| !f.is_empty());
+                if has_folders {
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        if ui.get_media_open() {
+                            scan(&ui);
+                        }
+                    });
+                }
+            });
         }
     });
     on!(on_media_closed, |ui| {
@@ -1323,7 +1336,7 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Setting
     let p = player.clone();
     on!(on_media_play_card, |ui, i| {
         match card_at(i).map(|c| c.target) {
-            Some(Target::Page(page)) => play_page(&ui, &p, &page, "play"),
+            Some(Target::Page(page)) => play_page(&ui, &page, "play"),
             Some(Target::File(f)) => play(&ui, &p, vec![f], 0),
             None => {}
         }
@@ -1360,10 +1373,9 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Setting
             crate::open_inputs(&ui, vec![input(t.path)], true);
         }
     });
-    let p = player.clone();
     on!(on_media_play_all, |ui, how| {
         let page = VIEW.with_borrow(|v| v.page.clone());
-        play_page(&ui, &p, &page, &how);
+        play_page(&ui, &page, &how);
     });
 
     on!(on_media_add_folder, |ui| {
@@ -1392,10 +1404,17 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Setting
         let Some(dir) = ui.get_media_folders().row_data(i.max(0) as usize) else {
             return;
         };
-        if let Err(e) = Db::open().and_then(|mut db| db.remove_folder(&dir)) {
-            ui.set_media_status(e.into());
-        }
-        load(&ui, None);
+        let dir = dir.to_string();
+        let weak = ui.as_weak();
+        std::thread::spawn(move || {
+            let result = Db::open().and_then(|mut db| db.remove_folder(&dir));
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if let Err(e) = result {
+                    ui.set_media_status(e.into());
+                }
+                load(&ui, None);
+            });
+        });
     });
     on!(on_media_rescan, |ui| {
         scan(&ui);
@@ -1471,14 +1490,11 @@ mod tests {
     }
 
     #[test]
-    fn user_dirs() {
-        let t = "# x\nXDG_MUSIC_DIR=\"$HOME/Muzica\"\nXDG_VIDEOS_DIR=\"/mnt/v\"\n";
-        let h = Path::new("/home/a");
-        assert_eq!(
-            user_dir(t, "XDG_MUSIC_DIR", h),
-            Some("/home/a/Muzica".into())
-        );
-        assert_eq!(user_dir(t, "XDG_VIDEOS_DIR", h), Some("/mnt/v".into()));
-        assert_eq!(user_dir(t, "XDG_X", h), None);
+    fn default_folders_excludes_home() {
+        let home = crate::process::home_dir();
+        for d in default_folders() {
+            assert!(d.is_dir());
+            assert_ne!(home.as_ref(), Some(&d));
+        }
     }
 }

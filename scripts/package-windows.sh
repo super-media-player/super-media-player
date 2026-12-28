@@ -31,7 +31,7 @@ cache="$root/dist/cache"
 mkdir -p "$cache"
 
 echo "==> building the Windows binary"
-cargo xwin build --release --target "$target" -p super-media-player
+cargo xwin build --release --locked --target "$target" -p super-media-player
 
 stage="$root/dist/build-windows/Super Media Player"
 rm -rf "$root/dist/build-windows"

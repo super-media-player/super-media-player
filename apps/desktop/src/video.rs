@@ -487,7 +487,20 @@ impl VideoRenderer {
         let Some(gl) = self.gl else { return };
         let size = ui.window().size();
         let (w, h) = (size.width as usize, size.height as usize);
-        let mut rgba = vec![0u8; w * h * 4];
+        if w == 0 || h == 0 {
+            if req.then_quit {
+                let _ = slint::quit_event_loop();
+            }
+            return;
+        }
+        let Some(row_bytes) = w.checked_mul(4) else {
+            return;
+        };
+        let Some(total_bytes) = row_bytes.checked_mul(h) else {
+            return;
+        };
+        let mut rgba = vec![0u8; total_bytes];
+        let [prev_align] = gl.integers::<1>(GL_PACK_ALIGNMENT);
         unsafe {
             (gl.pixel_storei)(GL_PACK_ALIGNMENT, 1);
             (gl.read_pixels)(
@@ -499,10 +512,11 @@ impl VideoRenderer {
                 GL_UNSIGNED_BYTE,
                 rgba.as_mut_ptr().cast(),
             );
+            (gl.pixel_storei)(GL_PACK_ALIGNMENT, prev_align);
         }
         // GL rows are bottom-up; PPM is top-down RGB.
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-        for row in rgba.chunks_exact(w * 4).rev() {
+        for row in rgba.chunks_exact(row_bytes).rev() {
             for px in row.as_chunks::<4>().0 {
                 ppm.extend_from_slice(&px[..3]);
             }
@@ -523,9 +537,11 @@ impl VideoRenderer {
 /// current (GLX hands out stubs for EGL names, unsafe to call).
 #[cfg(target_os = "linux")]
 fn egl_render_node(get: &dyn Fn(&CStr) -> *const c_void) -> Option<PathBuf> {
+    const EGL_EXTENSIONS: i32 = 0x3055;
     const EGL_DEVICE_EXT: i32 = 0x322C;
     const EGL_DRM_DEVICE_FILE_EXT: i32 = 0x3233;
     const EGL_DRM_RENDER_NODE_FILE_EXT: i32 = 0x3377;
+    type QueryString = unsafe extern "C" fn(*mut c_void, i32) -> *const std::ffi::c_char;
     type GetCurrentDisplay = unsafe extern "C" fn() -> *mut c_void;
     type QueryDisplayAttrib = unsafe extern "C" fn(*mut c_void, i32, *mut isize) -> u32;
     type QueryDeviceString = unsafe extern "C" fn(*mut c_void, i32) -> *const std::ffi::c_char;
@@ -538,6 +554,17 @@ fn egl_render_node(get: &dyn Fn(&CStr) -> *const c_void) -> Option<PathBuf> {
         // SAFETY: the pointers come from EGL's loader for these exact names
         // and signatures (EGL_EXT_device_query); an EGL context is current.
         unsafe {
+            let query_string: QueryString = std::mem::transmute(load(c"eglQueryString")?);
+            let client_exts = query_string(std::ptr::null_mut(), EGL_EXTENSIONS);
+            if client_exts.is_null()
+                || !CStr::from_ptr(client_exts)
+                    .to_str()
+                    .ok()?
+                    .split_whitespace()
+                    .any(|e| e == "EGL_EXT_device_query")
+            {
+                return None;
+            }
             let current: GetCurrentDisplay = std::mem::transmute(load(c"eglGetCurrentDisplay")?);
             let attrib: QueryDisplayAttrib =
                 std::mem::transmute(load(c"eglQueryDisplayAttribEXT")?);

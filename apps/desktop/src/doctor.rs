@@ -117,14 +117,123 @@ pub struct Facts {
     pub ffmpeg_updates: Option<usize>,
 }
 
-const DVDCSS_FIX: &str = "sudo apt install libdvd-pkg && sudo dpkg-reconfigure libdvd-pkg";
-const AACS_FIX: &str = "sudo apt install libaacs0 libbdplus0";
+#[cfg(target_os = "linux")]
+const DVDCSS_FIX_DEB: &str = "sudo apt install libdvd-pkg && sudo dpkg-reconfigure libdvd-pkg";
+#[cfg(target_os = "linux")]
+const AACS_FIX_DEB: &str = "sudo apt install libaacs0 libbdplus0";
 /// Building MakeMKV from source puts libmmbd where the app finds it.
-const MAKEMKV_FIX: &str = "sudo apt install build-essential pkg-config libc6-dev libssl-dev \
+#[cfg(target_os = "linux")]
+const MAKEMKV_FIX_DEB: &str = "sudo apt install build-essential pkg-config libc6-dev libssl-dev \
 libexpat1-dev libavcodec-dev libgl1-mesa-dev qtbase5-dev zlib1g-dev
 # Download makemkv-oss-<version>.tar.gz and makemkv-bin-<version>.tar.gz from makemkv.com/download, then:
 cd makemkv-oss-<version> && ./configure && make && sudo make install
 cd ../makemkv-bin-<version> && make && sudo make install";
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinuxDistro {
+    Debian,
+    Fedora,
+    Arch,
+    Other,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_distro() -> LinuxDistro {
+    let lower = std::fs::read_to_string("/etc/os-release")
+        .unwrap_or_default()
+        .to_lowercase();
+    if lower.contains("debian")
+        || lower.contains("ubuntu")
+        || lower.contains("mint")
+        || lower.contains("pop")
+    {
+        LinuxDistro::Debian
+    } else if lower.contains("fedora")
+        || lower.contains("rhel")
+        || lower.contains("centos")
+        || lower.contains("rocky")
+    {
+        LinuxDistro::Fedora
+    } else if lower.contains("arch")
+        || lower.contains("manjaro")
+        || lower.contains("endeavour")
+    {
+        LinuxDistro::Arch
+    } else {
+        LinuxDistro::Other
+    }
+}
+
+fn dvdcss_fix() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        match linux_distro() {
+            LinuxDistro::Debian => DVDCSS_FIX_DEB,
+            LinuxDistro::Fedora => "sudo dnf install libdvdcss",
+            LinuxDistro::Arch => "sudo pacman -S libdvdcss",
+            LinuxDistro::Other => "",
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "brew install libdvdcss"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        ""
+    }
+}
+
+fn aacs_fix() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        match linux_distro() {
+            LinuxDistro::Debian => AACS_FIX_DEB,
+            LinuxDistro::Fedora => "sudo dnf install libaacs libbdplus",
+            LinuxDistro::Arch => "sudo pacman -S libaacs libbdplus",
+            LinuxDistro::Other => "",
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "brew install libaacs libbdplus"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        ""
+    }
+}
+
+fn makemkv_fix() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        match linux_distro() {
+            LinuxDistro::Debian => MAKEMKV_FIX_DEB,
+            LinuxDistro::Fedora | LinuxDistro::Arch | LinuxDistro::Other => {
+                "# Download makemkv-oss-<version>.tar.gz and makemkv-bin-<version>.tar.gz from makemkv.com/download, then build and install both"
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ""
+    }
+}
+
+/// Quote a string for safe pasting into a POSIX shell; safe plain tokens
+/// (like `/dev/sr1` or `firmware.bin`) are left unquoted for readability.
+fn shell_quote(s: &str) -> String {
+    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+    if !clean.is_empty()
+        && clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b':'))
+    {
+        return clean;
+    }
+    format!("'{}'", clean.replace('\'', "'\\''"))
+}
 
 /// Collect the facts. Blocking (loads libraries, runs `makemkvcon`, reads
 /// the drives); `engine` comes from the running player.
@@ -243,7 +352,7 @@ const UHD_FIRMWARE: &[(&str, &str, &str, &str)] = &[(
 /// drive's LibreDrive status with it. A plain folder, since the MakeMKV snap
 /// can't read hidden ones.
 fn sdf_bin() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("uhd-flash").join("sdf.bin"))
+    crate::process::home_dir().map(|h| h.join("uhd-flash").join("sdf.bin"))
 }
 
 /// A drive's LibreDrive information, from `makemkvcon f --info`.
@@ -355,7 +464,6 @@ fn uhd_steps(
     snap: bool,
     info: Option<&LibreDrive>,
 ) -> (String, String) {
-    let dev = &d.device;
     // Name a firmware file only once the check has shown the platform.
     let known = info.and_then(|i| {
         UHD_FIRMWARE.iter().find(|(model, platform, _, _)| {
@@ -480,14 +588,20 @@ fn uhd_steps(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let file = known.map_or("<firmware file>.bin", |k| k.3);
+    let dev = shell_quote(&d.device);
+    let file = shell_quote(known.map_or("<firmware file>.bin", |k| k.3));
     let mut commands = String::new();
     if use_snap {
         commands += "# Let the MakeMKV snap write to the drive (needed to flash):\n\
                      sudo snap connect makemkv:optical-write\n";
     }
-    commands += "# Get sdf.bin into a working folder (every command below runs from there):\n\
-                 mkdir -p ~/uhd-flash && cd ~/uhd-flash && wget -N https://www.makemkv.com/sdf.bin\n";
+    if cfg!(target_os = "linux") {
+        commands += "# Get sdf.bin into a working folder (every command below runs from there):\n\
+                     mkdir -p ~/uhd-flash && cd ~/uhd-flash && wget -N https://www.makemkv.com/sdf.bin\n";
+    } else if cfg!(target_os = "macos") {
+        commands += "# Get sdf.bin into a working folder (every command below runs from there):\n\
+                     mkdir -p ~/uhd-flash && cd ~/uhd-flash && curl -fLO https://www.makemkv.com/sdf.bin\n";
+    }
     commands += &format!(
         "# Check (read-only):\n\
          {tool} f -d {dev} -f sdf.bin --info\n\
@@ -553,7 +667,7 @@ pub fn findings(f: &Facts) -> Vec<Finding> {
             "DVD decryption (libdvdcss) is missing",
             "Most store-bought DVDs are scrambled (CSS) and won't play without it.",
         )
-        .command(DVDCSS_FIX)
+        .command(dvdcss_fix())
     });
 
     // ---- Blu-ray ----
@@ -568,7 +682,7 @@ pub fn findings(f: &Facts) -> Vec<Finding> {
                 "Blu-ray decryption (libaacs) is missing",
                 "Commercial Blu-rays are encrypted (AACS) and won't play without it, or MakeMKV.",
             )
-            .command(AACS_FIX)
+            .command(aacs_fix())
         });
         if f.aacs && !f.bdplus {
             out.push(
@@ -577,7 +691,7 @@ pub fn findings(f: &Facts) -> Vec<Finding> {
                     "BD+ support (libbdplus) is missing",
                     "A few Blu-rays add BD+ protection on top of AACS; those won't play.",
                 )
-                .command(AACS_FIX),
+                .command(aacs_fix()),
             );
         }
         out.push(match &f.keydb {
@@ -614,10 +728,10 @@ pub fn findings(f: &Facts) -> Vec<Finding> {
                 "MakeMKV is installed but broken",
                 format!(
                     "makemkvcon won't start ({why}). It was built for an older system; \
-                     install the current version from source to fix it."
+                     install the current version from makemkv.com/download to fix it."
                 ),
             )
-            .command(MAKEMKV_FIX),
+            .command(makemkv_fix()),
         ),
         MakeMkv::Works if f.mmbd => out.push(Finding::new(
             Ok,
@@ -632,9 +746,9 @@ pub fn findings(f: &Facts) -> Vec<Finding> {
             Finding::new(
                 mkv_level(Problem),
                 "MakeMKV's library (libmmbd) is missing",
-                "makemkvcon runs, but the library other players use isn't installed. Install MakeMKV from source.",
+                "makemkvcon runs, but the library other players use isn't installed. Install MakeMKV from makemkv.com/download.",
             )
-            .command(MAKEMKV_FIX),
+            .command(makemkv_fix()),
         ),
         MakeMkv::NotFound if makemkv_mode => out.push(
             Finding::new(
@@ -643,7 +757,7 @@ pub fn findings(f: &Facts) -> Vec<Finding> {
                 "Settings → Blu-ray decryption is set to MakeMKV. Install it, or switch back to Automatic.",
             )
             .action(Action::OpenSettings)
-            .command(MAKEMKV_FIX),
+            .command(makemkv_fix()),
         ),
         MakeMkv::NotFound => {}
     }
@@ -766,7 +880,7 @@ pub fn findings(f: &Facts) -> Vec<Finding> {
     out
 }
 
-/// The findings as plain text, for "Copy report".
+/// The findings as plain text, for "Copy report" (home directory redacted to `~`).
 pub fn report(items: &[Finding]) -> String {
     let mut out = format!(
         "Super Media Player {} system check\n",
@@ -784,6 +898,38 @@ pub fn report(items: &[Finding]) -> String {
             out += &format!("Fix:\n{}\n", f.command);
         }
     }
+    redact_home(&out)
+}
+
+fn redact_home(text: &str) -> String {
+    let Some(home) = crate::process::home_dir() else {
+        return text.to_owned();
+    };
+    redact_prefix(text, &home.to_string_lossy())
+}
+
+fn redact_prefix(text: &str, home: &str) -> String {
+    let prefix = home.trim_end_matches(['/', '\\']);
+    if prefix.is_empty() || prefix == "~" {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(prefix) {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + prefix.len()..];
+        let boundary = after
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
+        if boundary {
+            out.push('~');
+        } else {
+            out.push_str(prefix);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
     out
 }
 
@@ -1067,5 +1213,18 @@ mod tests {
         let (steps, cmds) = uhd_steps(&d, &MakeMkv::Works, false, Some(&possible("MT1939")));
         assert!(!steps.contains("WH16NS60"), "{steps}");
         assert!(cmds.contains("<firmware file>.bin"));
+
+        // Shell quoting prevents command injection and newline breakout in uhd_steps.
+        let mut evil = drive(DriveState::Refuses);
+        evil.device = "/dev/sr0; touch /tmp/pwn\nrm -rf /".into();
+        let (_, evil_cmds) = uhd_steps(&evil, &MakeMkv::Works, false, None);
+        assert!(evil_cmds.contains("'/dev/sr0; touch /tmp/pwnrm -rf /'"));
+        assert!(!evil_cmds.lines().any(|l| l.trim_start().starts_with("rm ")));
+
+        // Home directory redaction avoids corrupting sibling usernames.
+        assert_eq!(
+            redact_prefix("/home/alice/.config/aacs/KEYDB.cfg /home/alice2/x", "/home/alice"),
+            "~/.config/aacs/KEYDB.cfg /home/alice2/x"
+        );
     }
 }

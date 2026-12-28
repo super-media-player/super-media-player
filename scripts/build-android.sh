@@ -50,18 +50,22 @@ done
 abis=("$@")
 ((${#abis[@]})) || abis=(arm64-v8a)
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | sed -n 1p)"
-IFS=. read -r major minor patch <<<"$version"
+base_version="${version%%-*}"
+base_version="${base_version%%+*}"
+IFS=. read -r major minor patch <<<"$base_version"
 # Android compares this number to tell which APK is newer.
-code=$((major * 1000000 + minor * 1000 + patch))
+code=$((10#$major * 1000000 + 10#$minor * 1000 + 10#$patch))
 
 # ---- signing key ----
 keystore="${SMP_ANDROID_KEYSTORE:-$HOME/.android/smp-test.keystore}"
 alias="${SMP_ANDROID_KEY_ALIAS:-smp}"
-export SMP_ANDROID_KEYSTORE_PASS="${SMP_ANDROID_KEYSTORE_PASS:-smp-test}"
+keystore_pass="${SMP_ANDROID_KEYSTORE_PASS:-smp-test}"
+unset SMP_ANDROID_KEYSTORE_PASS
 if [[ ! -f "$keystore" ]]; then
     [[ -z "${SMP_ANDROID_KEYSTORE:-}" ]] || { echo "error: no key in $keystore" >&2; exit 1; }
     mkdir -p "$(dirname "$keystore")"
-    keytool -genkeypair -keystore "$keystore" -storetype PKCS12 -storepass:env SMP_ANDROID_KEYSTORE_PASS \
+    SMP_ANDROID_KEYSTORE_PASS="$keystore_pass" keytool -genkeypair \
+        -keystore "$keystore" -storetype PKCS12 -storepass:env SMP_ANDROID_KEYSTORE_PASS \
         -alias "$alias" -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Super Media Player test"
 fi
 
@@ -118,6 +122,15 @@ for abi in "${abis[@]}"; do
     else
         echo "    note: no Python, so no YouTube (scripts/fetch-python-android.sh)"
     fi
+    if [[ -x "$bin/llvm-readelf" ]]; then
+        for so in "$stage/lib/$abi"/*.so; do
+            while read -r align; do
+                if (( align < 16384 )); then
+                    echo "warning: $(basename "$so") has LOAD segment alignment < 16 KB ($align)" >&2
+                fi
+            done < <("$bin/llvm-readelf" -lW "$so" | awk '$1 == "LOAD" { print $NF }')
+        done
+    fi
     "$tools/aapt2" link -I "$jar" --manifest "$app/AndroidManifest.xml" \
         --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" \
         --version-code "$code" --version-name "$version" \
@@ -130,7 +143,8 @@ for abi in "${abis[@]}"; do
     )
     "$tools/zipalign" -P 16 4 "$stage/app.apk" "$stage/aligned.apk"
     apk="$root/dist/super-media-player-$version-android-$abi.apk"
-    "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$alias" \
+    SMP_ANDROID_KEYSTORE_PASS="$keystore_pass" "$tools/apksigner" sign \
+        --ks "$keystore" --ks-key-alias "$alias" \
         --ks-pass env:SMP_ANDROID_KEYSTORE_PASS --out "$apk" "$stage/aligned.apk"
     rm -f "${apk:?}.idsig"
     "$tools/apksigner" verify "$apk"

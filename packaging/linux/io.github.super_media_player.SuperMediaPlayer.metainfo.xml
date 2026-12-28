@@ -30,5 +30,38 @@
     <category>AudioVideo</category>
     <category>Player</category>
   </categories>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Video playback with floating controls and seek-bar previews</caption>
+      <image type="source" width="1100" height="680">https://raw.githubusercontent.com/super-media-player/super-media-player/main/docs/images/video.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Media library with albums, artists, series and Continue watching</caption>
+      <image type="source" width="1100" height="680">https://raw.githubusercontent.com/super-media-player/super-media-player/main/docs/images/media-library.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Music player with artwork, timed lyrics and beat line</caption>
+      <image type="source" width="1100" height="680">https://raw.githubusercontent.com/super-media-player/super-media-player/main/docs/images/music.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Interactive DVD menus, Blu-rays and audio CDs</caption>
+      <image type="source" width="1100" height="680">https://raw.githubusercontent.com/super-media-player/super-media-player/main/docs/images/dvd-menu.jpg</image>
+    </screenshot>
+    <screenshot>
+      <caption>10-band equalizer, tone controls and audio effects</caption>
+      <image type="source" width="1100" height="680">https://raw.githubusercontent.com/super-media-player/super-media-player/main/docs/images/equalizer.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Built-in MilkDrop music visualizations</caption>
+      <image type="source" width="1100" height="680">https://raw.githubusercontent.com/super-media-player/super-media-player/main/docs/images/visual-milkdrop.jpg</image>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.96.0" date="2026-12-27">
+      <description>
+        <p>Security hardening, cross-platform fixes, and visual installer updates.</p>
+      </description>
+    </release>
+  </releases>
   <content_rating type="oars-1.1"/>
 </component>

@@ -337,14 +337,29 @@ pub fn load_all() -> (Vec<Skin>, Vec<String>) {
     (all, warnings)
 }
 
+const MAX_SKIN_BYTES: u64 = 256 * 1024;
+
+fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains(['/', '\\', '\0', '\r', '\n'])
+        && !id.contains("..")
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+}
+
+fn one_line(s: &str) -> String {
+    s.chars().filter(|c| !matches!(c, '\r' | '\n')).collect()
+}
+
 fn read_dir(dir: &Path, warnings: &mut Vec<String>) -> Vec<(Skin, Vec<String>)> {
+    use std::io::Read;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut paths: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "skin") && p.is_file())
+        .filter(|p| p.extension().is_some_and(|e| e == "skin"))
         .collect();
     paths.sort();
     let mut out = Vec::new();
@@ -354,8 +369,46 @@ fn read_dir(dir: &Path, warnings: &mut Vec<String>) -> Vec<(Skin, Vec<String>)> 
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
+        if !is_safe_id(&id) {
+            warnings.push(format!("{id}.skin: invalid skin file name"));
+            continue;
+        }
+        let Ok(lmeta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if lmeta.file_type().is_symlink() {
+            // Follow only if the target is a regular file (never FIFOs or devices).
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.len() > MAX_SKIN_BYTES {
+                warnings.push(format!("{id}.skin: file is too large (over 256 KB)"));
+                continue;
+            }
+        } else if !lmeta.is_file() {
+            continue;
+        } else if lmeta.len() > MAX_SKIN_BYTES {
+            warnings.push(format!("{id}.skin: file is too large (over 256 KB)"));
+            continue;
+        }
+        let mut buf = Vec::new();
+        let read_res = std::fs::File::open(&path)
+            .and_then(|f| f.take(MAX_SKIN_BYTES + 1).read_to_end(&mut buf));
+        let text = match read_res {
+            Ok(_) if buf.len() as u64 > MAX_SKIN_BYTES => {
+                warnings.push(format!("{id}.skin: file is too large (over 256 KB)"));
+                continue;
+            }
+            Ok(_) => match String::from_utf8(buf) {
+                Ok(t) => t,
+                Err(e) => {
+                    warnings.push(format!("{id}.skin: {e}"));
+                    continue;
+                }
+            },
             Err(e) => {
                 warnings.push(format!("{id}.skin: {e}"));
                 continue;
@@ -582,7 +635,7 @@ pub fn save_shown(ui: &AppWindow, skin: &Skin) -> std::io::Result<(String, Strin
     // both views.
     let theme = Palette::of_layout(&skin.layout) == Palette::Theme;
     let (id, name, path) = match &skin.path {
-        Some(path) if path.parent() == Some(dir.as_path()) => {
+        Some(path) if path.parent() == Some(dir.as_path()) && is_safe_id(&skin.id) => {
             (skin.id.clone(), skin.name.clone(), path.clone())
         }
         _ => {
@@ -590,18 +643,30 @@ pub fn save_shown(ui: &AppWindow, skin: &Skin) -> std::io::Result<(String, Strin
             let (id, name) = if theme && plain {
                 ("my-theme".to_owned(), "My theme".to_owned())
             } else {
+                if !is_safe_id(&skin.id) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid skin id",
+                    ));
+                }
                 (format!("my-{}", skin.id), format!("My {}", skin.name))
             };
             let path = dir.join(format!("{id}.skin"));
             (id, name, path)
         }
     };
+    if !is_safe_id(&id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid skin id",
+        ));
+    }
     let mut skin = skin.clone();
     if theme {
         skin.layout = ANY.to_owned();
     }
     let text = shown_skin_text(ui, &skin, &name);
-    std::fs::write(&path, text)?;
+    crate::process::atomic_write(&path, text.as_bytes(), false)?;
     Ok((id, name))
 }
 
@@ -618,18 +683,14 @@ fn shown_skin_text(ui: &AppWindow, skin: &Skin, name: &str) -> String {
     };
     let mut text = format!(
         "# Made with Super Media Player's Looks panel (View › Themes and colours).\n\
-         name = {name}\nlayout = {}\n",
-        skin.layout
+         name = {}\nlayout = {}\n",
+        one_line(name),
+        one_line(&skin.layout)
     );
     if !skin.author.is_empty() {
-        text += &format!(
-            "author = {}
-",
-            skin.author
-        );
+        text += &format!("author = {}\n", one_line(&skin.author));
     }
-    text += "
-";
+    text += "\n";
     for &p in &edited {
         for prop in p.props() {
             let shown = (prop.get)(ui);
@@ -651,7 +712,7 @@ fn shown_skin_text(ui: &AppWindow, skin: &Skin, name: &str) -> String {
                         .rev()
                         .find(|(sp, k, _)| *sp == p && k == prop.key)
                     {
-                        text += &format!("{} = {v}\n", key_of(p, prop.key));
+                        text += &format!("{} = {}\n", key_of(p, prop.key), one_line(v));
                     }
                 }
             }
@@ -664,7 +725,7 @@ fn shown_skin_text(ui: &AppWindow, skin: &Skin, name: &str) -> String {
         }
         match v {
             Val::Color(c) => text += &format!("{} = {}\n", key_of(*p, key), color_text(*c)),
-            Val::Str(s) => text += &format!("{} = {s}\n", key_of(*p, key)),
+            Val::Str(s) => text += &format!("{} = {}\n", key_of(*p, key), one_line(s)),
         }
     }
     text

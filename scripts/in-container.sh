@@ -29,6 +29,14 @@ cache="$HOME/.cache/smp-build"
 mkdir -p "$cache/cargo-registry" "$cache/cargo-git" "$cache/home"
 env_args=()
 while IFS='=' read -r name _; do env_args+=(-e "$name"); done < <(env | grep -E '^SMP_[A-Z0-9_]+=' || true)
+if [[ $# -eq 0 ]]; then
+    echo "usage: $0 [--image[=DATE]] <command> [args...]" >&2
+    exit 1
+elif [[ $# -eq 1 ]]; then
+    cmd=(bash -c "$1")
+else
+    cmd=("$@")
+fi
 exec podman run --rm --init --userns=keep-id --security-opt label=disable \
     -v "$root:/src" \
     -v "$cache/cargo-registry:/opt/cargo/registry" \
@@ -36,4 +44,4 @@ exec podman run --rm --init --userns=keep-id --security-opt label=disable \
     -v "$cache/home:/home/build" \
     -e HOME=/home/build -e CARGO_TERM_COLOR=never \
     "${env_args[@]}" \
-    -w /src "$image" bash -c "$*"
+    -w /src "$image" "${cmd[@]}"

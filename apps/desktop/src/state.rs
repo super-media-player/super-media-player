@@ -215,11 +215,11 @@ impl UiState {
                 crate::reopen::log_line(ui, &prefix, &text);
                 if let Some(hint) = disc_protection_hint(&prefix, &text) {
                     if prefix == "bd" {
-                        log::error!("{}", DISC_PROTECTION_HELP);
+                        log::error!("{}", disc_protection_help());
                     }
                     // An Ultra HD disc's own explanation says more than AACS's.
                     if self.open_failure_hint.as_deref() != Some(crate::disc::UHD_HELP) {
-                        self.open_failure_hint = Some(hint.to_owned());
+                        self.open_failure_hint = Some(hint);
                     }
                 }
                 if self.opening
@@ -481,15 +481,9 @@ impl UiState {
     }
 
     fn artist(&self) -> Option<String> {
-        let get = |k: &str| {
-            self.metadata
-                .iter()
-                .find(|(key, v)| key == k && !v.trim().is_empty())
-                .map(|(_, v)| v.trim().to_owned())
-        };
-        get("artist")
-            .or_else(|| get("album_artist"))
-            .or_else(|| get("albumartist"))
+        self.tag("artist")
+            .or_else(|| self.tag("album_artist"))
+            .or_else(|| self.tag("albumartist"))
     }
 
     /// Show a picture of the artist: one next to the file, else (when turned
@@ -501,6 +495,7 @@ impl UiState {
         let key = format!("{}\n{}", artist.as_deref().unwrap_or(""), path);
         if settings.artist_image == "off" || path.is_empty() {
             self.artist_shown = None;
+            UI_KEY.with_borrow_mut(|k| *k = None);
             ui.set_has_artist_image(false);
             return;
         }
@@ -508,6 +503,7 @@ impl UiState {
             return;
         }
         self.artist_shown = Some(key.clone());
+        UI_KEY.with_borrow_mut(|k| *k = self.artist_shown.clone());
         ui.set_has_artist_image(false);
         let online = settings.artist_image_online;
         let weak = ui.as_weak();
@@ -533,7 +529,6 @@ impl UiState {
                 });
             });
         });
-        UI_KEY.with_borrow_mut(|k| *k = self.artist_shown.clone());
     }
 
     /// "320 kbps · 44.1 kHz" for the compact view.
@@ -598,14 +593,19 @@ impl UiState {
         let get = |k: &str| {
             self.metadata
                 .iter()
-                .find(|(key, _)| key == k)
+                .find(|(key, _)| key.eq_ignore_ascii_case(k))
                 .map(|(_, v)| v.as_str())
         };
-        let parts: Vec<&str> = [get("artist").or(get("album_artist")), get("album")]
-            .into_iter()
-            .flatten()
-            .filter(|s| !s.is_empty())
-            .collect();
+        let parts: Vec<&str> = [
+            get("artist")
+                .or_else(|| get("album_artist"))
+                .or_else(|| get("albumartist")),
+            get("album"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect();
         if !parts.is_empty() {
             return parts.join(" — ");
         }
@@ -768,33 +768,45 @@ fn is_disc_timing_note(prefix: &str, text: &str) -> bool {
     }
 }
 
-const DISC_PROTECTION_HELP: &str = "This Blu-ray is encrypted. Commercial discs use \
+fn aacs_keydb_display() -> String {
+    crate::settings::aacs_keydb()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "~/.config/aacs/KEYDB.cfg".into())
+}
+
+fn disc_protection_help() -> String {
+    format!(
+        "This Blu-ray is encrypted. Commercial discs use \
 AACS (and some BD+). mpv decrypts them through libbluray, which needs either libaacs with \
-a key database (~/.config/aacs/KEYDB.cfg, holding this disc's key) or MakeMKV's libmmbd \
-(run with LIBAACS_PATH=libmmbd LIBBDPLUS_PATH=libmmbd).";
+a key database ({}, holding this disc's key) or MakeMKV's libmmbd \
+(run with LIBAACS_PATH=libmmbd LIBBDPLUS_PATH=libmmbd).",
+        aacs_keydb_display()
+    )
+}
 
 /// A short explanation for the user when mpv's Blu-ray stream (log prefix "bd")
 /// reports that the disc's copy protection could not be removed.
-fn disc_protection_hint(prefix: &str, text: &str) -> Option<&'static str> {
+fn disc_protection_hint(prefix: &str, text: &str) -> Option<String> {
     if prefix.starts_with("dvdnav") || prefix.starts_with("dvd") {
         return (text.contains("Encrypted DVD support unavailable")
             || text.contains("No css library available")
             || text.contains("Error cracking CSS key"))
-        .then_some(crate::disc::DVDCSS_MISSING);
+        .then(|| crate::disc::DVDCSS_MISSING.to_owned());
     }
     if prefix != "bd" {
         return None;
     }
     if text.contains("cannot find libaacs") {
-        Some("This Blu-ray is copy-protected (AACS) and libaacs is not installed")
+        Some("This Blu-ray is copy-protected (AACS) and libaacs is not installed".into())
     } else if text.contains("AACS error: missing config file") {
-        Some(
-            "This Blu-ray is copy-protected (AACS): add a key database in ~/.config/aacs/KEYDB.cfg",
-        )
+        Some(format!(
+            "This Blu-ray is copy-protected (AACS): add a key database in {}",
+            aacs_keydb_display()
+        ))
     } else if text.contains("AACS error") {
-        Some("This Blu-ray is copy-protected (AACS) and its key is not in your key database")
+        Some("This Blu-ray is copy-protected (AACS) and its key is not in your key database".into())
     } else if text.contains("BD+") {
-        Some("This Blu-ray is copy-protected (BD+) and could not be decrypted")
+        Some("This Blu-ray is copy-protected (BD+) and could not be decrypted".into())
     } else {
         None
     }
@@ -855,7 +867,8 @@ fn source_detail(filename: &str) -> SharedString {
         return "DVD".into();
     }
     if let Some((scheme, rest)) = filename.split_once("://") {
-        let host = rest.split('/').next().unwrap_or_default();
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = authority.rsplit('@').next().unwrap_or(authority);
         return if host.is_empty() {
             scheme.to_uppercase().into()
         } else {
@@ -878,6 +891,10 @@ mod tests {
         assert_eq!(
             source_detail("https://example.com/live/stream.m3u8"),
             "example.com"
+        );
+        assert_eq!(
+            source_detail("https://user:secret@example.com:8080/live?token=1"),
+            "example.com:8080"
         );
         assert_eq!(source_detail("dvd://"), "DVD");
         assert_eq!(

@@ -53,6 +53,10 @@ impl Positions {
     }
 
     fn set(&mut self, path: &str, pos: Option<f64>) {
+        if path.contains(['\n', '\r']) {
+            return;
+        }
+        let pos = pos.filter(|t| t.is_finite() && *t >= 0.0);
         let before = self.entries.len();
         let old = self.get(path);
         self.entries.retain(|(_, p)| p != path);
@@ -80,16 +84,13 @@ impl Positions {
         self.dirty = false;
         self.last_save = Some(Instant::now());
         let Some(path) = file() else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         let text: String = self
             .entries
             .iter()
+            .filter(|(t, p)| t.is_finite() && *t >= 0.0 && !p.contains(['\n', '\r']))
             .map(|(t, p)| format!("{t:.1}\t{p}\n"))
             .collect();
-        let tmp = path.with_extension("tsv.tmp");
-        if let Err(e) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)) {
+        if let Err(e) = crate::process::atomic_write(&path, text.as_bytes(), true) {
             log::warn!("could not save resume positions: {e}");
         }
     }
@@ -123,11 +124,11 @@ fn parse(text: &str) -> Vec<(f64, String)> {
         .filter_map(|l| {
             let (t, p) = l.split_once('\t')?;
             Some((
-                t.parse::<f64>().ok().filter(|t| t.is_finite())?,
+                t.parse::<f64>().ok().filter(|t| t.is_finite() && *t >= 0.0)?,
                 p.to_owned(),
             ))
         })
-        .filter(|(_, p)| !p.is_empty())
+        .filter(|(_, p)| !p.is_empty() && !p.contains(['\n', '\r']))
         .take(MAX_ENTRIES)
         .collect()
 }

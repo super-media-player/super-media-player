@@ -18,6 +18,9 @@ use slint::{ComponentHandle, VecModel};
 slint::include_modules!();
 
 // The player's own skin loader, to draw the built-in skins.
+#[allow(dead_code, unused_imports)]
+#[path = "../src/process.rs"]
+mod process;
 #[allow(dead_code)]
 #[path = "../src/settings.rs"]
 mod settings;

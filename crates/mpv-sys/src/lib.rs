@@ -300,7 +300,7 @@ unsafe impl Sync for Mpv {}
 
 #[derive(Debug)]
 pub enum LoadError {
-    /// No candidate library could be opened. Holds every path tried with its error.
+    /// No usable candidate library could be loaded. Holds every path tried with its error.
     NotFound(Vec<(PathBuf, String)>),
     MissingSymbol(&'static str, String),
     /// The library's client API major version is not the one these bindings target.
@@ -333,36 +333,107 @@ impl std::fmt::Display for LoadError {
 impl std::error::Error for LoadError {}
 
 /// Library file names to try, per platform, in order.
-fn library_names() -> &'static [&'static str] {
-    if cfg!(target_os = "windows") {
-        &["libmpv-2.dll", "mpv-2.dll", "mpv-1.dll"]
-    } else if cfg!(target_os = "macos") {
-        &["libmpv.2.dylib", "libmpv.dylib"]
-    } else {
-        &["libmpv.so.2", "libmpv.so"]
+fn library_names_for(os: &str) -> &'static [&'static str] {
+    match os {
+        "windows" => &["libmpv-2.dll", "mpv-2.dll"],
+        "macos" => &["libmpv.2.dylib", "libmpv.dylib"],
+        _ => &["libmpv.so.2", "libmpv.so"],
     }
 }
 
+/// Candidate library path paired with whether it was explicitly configured
+/// via `SMP_LIBMPV` (explicit paths are always attempted and recorded in
+/// diagnostics even when they do not exist on disk).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Candidate {
+    path: PathBuf,
+    explicit: bool,
+}
+
 /// Paths to try: `$SMP_LIBMPV`, then next to the executable (and in
-/// `lib/` beside it), then the bare names, which the OS loader resolves.
-fn candidate_paths() -> Vec<PathBuf> {
+/// `lib/` beside it, plus `../Frameworks/` on macOS), then the bare names,
+/// which the OS loader resolves.
+fn candidate_paths() -> Vec<Candidate> {
+    let env_override = std::env::var_os("SMP_LIBMPV")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let os = if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "unix"
+    };
+    candidate_paths_for(env_override.as_deref(), exe_dir.as_deref(), os)
+}
+
+fn candidate_paths_for(
+    env_override: Option<&Path>,
+    exe_dir: Option<&Path>,
+    os: &str,
+) -> Vec<Candidate> {
     let mut out = Vec::new();
     // Empty counts as unset: loading "" would open the executable itself.
-    if let Some(p) = std::env::var_os("SMP_LIBMPV").filter(|p| !p.is_empty()) {
-        out.push(PathBuf::from(p));
+    if let Some(p) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        out.push(Candidate {
+            path: p.to_path_buf(),
+            explicit: true,
+        });
     }
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .as_deref()
-        .and_then(Path::parent)
-    {
-        for name in library_names() {
-            out.push(dir.join(name));
-            out.push(dir.join("lib").join(name));
+    let names = library_names_for(os);
+    if let Some(dir) = exe_dir {
+        for name in names {
+            out.push(Candidate {
+                path: dir.join(name),
+                explicit: false,
+            });
+            out.push(Candidate {
+                path: dir.join("lib").join(name),
+                explicit: false,
+            });
+            if os == "macos" {
+                let frameworks = dir
+                    .parent()
+                    .map_or_else(|| dir.join("../Frameworks"), |p| p.join("Frameworks"));
+                out.push(Candidate {
+                    path: frameworks.join(name),
+                    explicit: false,
+                });
+            }
         }
     }
-    out.extend(library_names().iter().map(PathBuf::from));
+    out.extend(names.iter().map(|name| Candidate {
+        path: PathBuf::from(name),
+        explicit: false,
+    }));
     out
+}
+
+/// Open a shared library safely. On Windows, bare (non-absolute) DLL filenames
+/// are loaded with `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (`0x0000_1000`) so the
+/// current working directory is NOT searched (prevents DLL search-order hijacking).
+#[cfg(windows)]
+unsafe fn open_library(path: &Path) -> Result<libloading::Library, libloading::Error> {
+    if path.is_absolute() {
+        unsafe { libloading::Library::new(path) }
+    } else {
+        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+        unsafe {
+            libloading::os::windows::Library::load_with_flags(
+                path,
+                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        }
+        .map(libloading::Library::from)
+    }
+}
+
+#[cfg(not(windows))]
+unsafe fn open_library(path: &Path) -> Result<libloading::Library, libloading::Error> {
+    unsafe { libloading::Library::new(path) }
 }
 
 /// Load libmpv once per process and return the shared function table.
@@ -372,21 +443,34 @@ pub fn load() -> Result<&'static Mpv, &'static LoadError> {
 }
 
 fn load_uncached() -> Result<Mpv, LoadError> {
+    load_from_candidates(candidate_paths())
+}
+
+fn load_from_candidates(candidates: Vec<Candidate>) -> Result<Mpv, LoadError> {
     let mut tried = Vec::new();
-    for path in candidate_paths() {
-        // Skip absolute paths that don't exist to keep the error list short.
-        if path.is_absolute() && !path.exists() {
+    for Candidate { path, explicit } in candidates {
+        // Skip non-explicit absolute paths that don't exist to keep the error list short.
+        // Explicit SMP_LIBMPV paths are always attempted and recorded in `tried`.
+        if !explicit && path.is_absolute() && !path.exists() {
             continue;
         }
         // SAFETY: loading libmpv runs its library constructors, which is expected.
-        match unsafe { libloading::Library::new(&path) } {
+        match unsafe { open_library(&path) } {
             Ok(lib) => {
-                let mpv = unsafe { Mpv::from_library(lib, path)? };
+                let mpv = match unsafe { Mpv::from_library(lib, path.clone()) } {
+                    Ok(mpv) => mpv,
+                    Err(e) => {
+                        tried.push((path, e.to_string()));
+                        continue;
+                    }
+                };
                 // c_ulong is 32-bit on Windows, 64-bit elsewhere.
                 #[allow(clippy::useless_conversion)]
                 let version = u64::from(unsafe { (mpv.mpv_client_api_version)() });
                 if version >> 16 != 2 {
-                    return Err(LoadError::UnsupportedVersion(version));
+                    let err = LoadError::UnsupportedVersion(version);
+                    tried.push((path, err.to_string()));
+                    continue;
                 }
                 return Ok(mpv);
             }
@@ -394,4 +478,95 @@ fn load_uncached() -> Result<Mpv, LoadError> {
         }
     }
     Err(LoadError::NotFound(tried))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_candidates_exclude_mpv_1() {
+        let names = library_names_for("windows");
+        assert_eq!(names, &["libmpv-2.dll", "mpv-2.dll"]);
+        assert!(!names.contains(&"mpv-1.dll"));
+    }
+
+    #[test]
+    fn macos_candidates_include_frameworks_dir() {
+        let exe_dir = Path::new("/Applications/SMP.app/Contents/MacOS");
+        let candidates = candidate_paths_for(None, Some(exe_dir), "macos");
+        let paths: Vec<&Path> = candidates.iter().map(|c| c.path.as_path()).collect();
+        assert!(
+            paths.contains(&Path::new(
+                "/Applications/SMP.app/Contents/Frameworks/libmpv.2.dylib"
+            )),
+            "missing Frameworks/libmpv.2.dylib in {paths:?}"
+        );
+        assert!(
+            paths.contains(&Path::new(
+                "/Applications/SMP.app/Contents/Frameworks/libmpv.dylib"
+            )),
+            "missing Frameworks/libmpv.dylib in {paths:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_smp_libmpv_recorded_even_when_missing() {
+        let missing_explicit = PathBuf::from("/nonexistent/explicit/libmpv.so.2");
+        let missing_implicit = PathBuf::from("/nonexistent/implicit/libmpv.so.2");
+        let err = load_from_candidates(vec![
+            Candidate {
+                path: missing_explicit.clone(),
+                explicit: true,
+            },
+            Candidate {
+                path: missing_implicit.clone(),
+                explicit: false,
+            },
+        ])
+        .err()
+        .expect("should fail to load nonexistent paths");
+        match err {
+            LoadError::NotFound(tried) => {
+                assert!(
+                    tried.iter().any(|(p, _)| p == &missing_explicit),
+                    "explicit missing path must be recorded in tried: {tried:?}"
+                );
+                assert!(
+                    !tried.iter().any(|(p, _)| p == &missing_implicit),
+                    "implicit missing absolute path should be skipped: {tried:?}"
+                );
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_symbol_continues_to_remaining_candidates() {
+        // Loading the test binary itself or libc succeeds via dlopen on Unix
+        // (or fails cleanly); pick the current executable as a candidate that
+        // opens with MissingSymbol, followed by a missing explicit candidate.
+        let exe = std::env::current_exe().expect("current_exe");
+        let fallback = PathBuf::from("/nonexistent/after/missing_symbol/libmpv.so.2");
+        let err = load_from_candidates(vec![
+            Candidate {
+                path: exe.clone(),
+                explicit: true,
+            },
+            Candidate {
+                path: fallback.clone(),
+                explicit: true,
+            },
+        ])
+        .err()
+        .expect("should fail");
+        match err {
+            LoadError::NotFound(tried) => {
+                assert_eq!(tried.len(), 2, "must try both candidates: {tried:?}");
+                assert_eq!(tried[0].0, exe);
+                assert_eq!(tried[1].0, fallback);
+            }
+            other => panic!("expected NotFound with all tried paths, got {other:?}"),
+        }
+    }
 }

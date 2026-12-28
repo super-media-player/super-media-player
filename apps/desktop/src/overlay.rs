@@ -119,9 +119,20 @@ impl Overlay {
     /// e.g. paused: everything holds still); `notes`: the note meter's
     /// energies while it runs; `beat`: pulse.rs `hit`.
     pub fn tick(&mut self, levels: Option<&[f32]>, notes: Option<&[f32]>, beat: f32) {
-        let Some(l) = levels.filter(|l| l.len() == BANDS) else {
+        let Some(raw) = levels.filter(|l| l.len() == BANDS) else {
             return;
         };
+        let mut clean = [0.0f32; BANDS];
+        for (dst, &v) in clean.iter_mut().zip(raw) {
+            *dst = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        }
+        let l = &clean[..];
+        let beat = if beat.is_finite() {
+            beat.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let notes = notes.filter(|n| n.iter().all(|v| v.is_finite()));
         let (lo, hi) = l
             .iter()
             .fold((1f32, 0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));

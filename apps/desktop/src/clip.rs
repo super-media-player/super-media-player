@@ -121,6 +121,7 @@ fn options(job: &Job) -> Vec<(String, String)> {
 /// Run `job`, reporting progress (0..1). Blocks; run it on a worker thread.
 /// Leaves no partial file behind when it fails or is cancelled.
 pub fn run(job: &Job, cancel: &AtomicBool, progress: impl Fn(f32)) -> Result<PathBuf, String> {
+    let existed = job.out.exists();
     let (tx, rx) = channel();
     let mut cfg = PlayerConfig::headless();
     // Encoding mode brings its own outputs.
@@ -162,11 +163,15 @@ pub fn run(job: &Job, cancel: &AtomicBool, progress: impl Fn(f32)) -> Result<Pat
     match result {
         Ok(()) if std::fs::metadata(&job.out).is_ok_and(|m| m.len() > 0) => Ok(job.out.clone()),
         Ok(()) => {
-            let _ = std::fs::remove_file(&job.out);
+            if !existed {
+                let _ = std::fs::remove_file(&job.out);
+            }
             Err("nothing was written".to_owned())
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&job.out);
+            if !existed {
+                let _ = std::fs::remove_file(&job.out);
+            }
             Err(e)
         }
     }
@@ -174,47 +179,21 @@ pub fn run(job: &Job, cancel: &AtomicBool, progress: impl Fn(f32)) -> Result<Pat
 
 /// The user's Videos folder (XDG), else their home folder.
 pub fn videos_dir() -> PathBuf {
-    user_dir("XDG_VIDEOS_DIR", "Videos")
-}
-
-/// An XDG user folder (`key` from ~/.config/user-dirs.dirs), else
-/// ~/`fallback`, else the home folder.
-pub fn user_dir(key: &str, fallback: &str) -> PathBuf {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let prefix = format!("{key}=");
-    let from_xdg = std::fs::read_to_string(home.join(".config/user-dirs.dirs"))
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find_map(|l| l.strip_prefix(prefix.as_str()))
-                .map(|v| {
-                    v.trim_matches('"')
-                        .replace("$HOME", &home.to_string_lossy())
-                })
-        })
-        .map(PathBuf::from);
-    from_xdg
-        .or_else(|| Some(home.join(fallback)))
-        .filter(|d| d.is_dir())
-        .unwrap_or(home)
+    crate::process::videos_dir()
+        .or_else(crate::process::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// A file name for the clip that doesn't overwrite anything: the title, the
 /// start time, the format's extension.
 pub fn output_path(dir: &Path, title: &str, start: f64, format: Format) -> PathBuf {
-    let clean: String = title
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || " -_.()".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(80)
-        .collect();
-    let clean = clean.trim().trim_matches('.');
-    let clean = if clean.is_empty() { "clip" } else { clean };
+    let truncated: String = title.chars().take(80).collect();
+    let clean = crate::process::sanitize_filename(&truncated);
+    let clean = if clean.is_empty() {
+        "clip"
+    } else {
+        clean.as_str()
+    };
     let t = start.max(0.0) as u64;
     let stamp = format!("{}-{:02}-{:02}", t / 3600, t / 60 % 60, t % 60);
     let ext = format.ext();

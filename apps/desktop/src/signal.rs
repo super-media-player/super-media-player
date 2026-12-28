@@ -200,7 +200,9 @@ pub fn allow_rates() -> Result<String, String> {
     if !live.status.success() {
         return Err(String::from_utf8_lossy(&live.stderr).trim().to_owned());
     }
-    let dir = config_home().join("pipewire/pipewire.conf.d");
+    let dir = config_home()
+        .ok_or_else(|| "could not determine configuration directory".to_owned())?
+        .join("pipewire/pipewire.conf.d");
     let file = dir.join("50-super-media-player-rates.conf");
     let text = format!(
         "# Written by Super Media Player (Audio & Subtitles > Signal path):\n\
@@ -208,8 +210,7 @@ pub fn allow_rates() -> Result<String, String> {
          # converting everything to one rate. Delete this file to undo.\n\
          context.properties = {{\n    default.clock.allowed-rates = [ {list} ]\n}}\n"
     );
-    std::fs::create_dir_all(&dir)
-        .and_then(|()| std::fs::write(&file, text))
+    crate::process::atomic_write(&file, text.as_bytes(), false)
         .map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(format!(
         "The sound card now follows each file's sample rate (kept in {}). It applies from the next song.",
@@ -217,13 +218,11 @@ pub fn allow_rates() -> Result<String, String> {
     ))
 }
 
-fn config_home() -> PathBuf {
+fn config_home() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
-        })
+        .or_else(|| crate::process::home_dir().map(|h| h.join(".config")))
 }
 
 /// Everything mpv and the system say about the path now. Blocking (runs

@@ -20,7 +20,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use player_core::{Player, Value};
 use slint::{ComponentHandle, ModelRc, VecModel};
@@ -29,7 +30,6 @@ use crate::settings::{self, Settings};
 use crate::{AppWindow, ScriptRow};
 
 /// What scripts find in mpv's configuration folder.
-#[cfg(unix)]
 const LINKED: &[&str] = &["scripts", "script-opts", "script-modules", "fonts"];
 
 /// Palette and shortcut ids are `script:<binding>`.
@@ -39,6 +39,8 @@ pub const ACTION: &str = "script:";
 const SLOW_OPEN: Duration = Duration::from_secs(8);
 /// How long quitting waits for scripts.
 const SHUTDOWN: Duration = Duration::from_secs(4);
+/// How long a multi-key chord prefix stays active between key presses.
+const CHORD_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Names mpv's own clients have; a script of that name gets a number.
 const TAKEN: &[&str] = &[
@@ -216,9 +218,9 @@ thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     /// Something was opened since the player started.
     static STARTED: Cell<bool> = const { Cell::new(false) };
-    /// The keys scripts hold down now, and the last one given to them.
+    /// The keys scripts hold down now, and any active multi-key chord prefix.
     static HELD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    static LAST: RefCell<String> = const { RefCell::new(String::new()) };
+    static CHORD: RefCell<Option<(Vec<String>, Instant)>> = const { RefCell::new(None) };
     static SLOW: RefCell<slint::Timer> = RefCell::new(slint::Timer::default());
     static LATER: RefCell<slint::Timer> = RefCell::new(slint::Timer::default());
 }
@@ -231,7 +233,7 @@ pub fn user_dir() -> Option<PathBuf> {
 /// mpv's configuration folder: links to what scripts need, and nothing else
 /// of the user's.
 #[cfg(unix)]
-fn prepare_home(home: &Path, config: &Path) -> std::io::Result<()> {
+fn prepare_home(home: &Path, config: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(home)?;
     for name in LINKED {
         let (link, target) = (home.join(name), config.join(name));
@@ -252,7 +254,62 @@ fn prepare_home(home: &Path, config: &Path) -> std::io::Result<()> {
             )));
         }
     }
+    Ok(home.to_path_buf())
+}
+
+#[cfg(not(unix))]
+fn copy_dir_files(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)?.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_files(&from, &to)?;
+        } else if ft.is_file() {
+            std::fs::copy(&from, &to)?;
+        }
+    }
     Ok(())
+}
+
+/// On Windows, creating symlinks requires elevated rights or Developer Mode.
+/// Use `config` directly when it has no `mpv.conf`/`config`; otherwise mirror
+/// `script-opts`/`script-modules`/`fonts` into `home` without `mpv.conf`.
+#[cfg(not(unix))]
+fn prepare_home(home: &Path, config: &Path) -> std::io::Result<PathBuf> {
+    let has_mpv_conf = ["mpv.conf", "config"].iter().any(|n| config.join(n).exists());
+    if !has_mpv_conf {
+        std::fs::create_dir_all(config)?;
+        return Ok(config.to_path_buf());
+    }
+    std::fs::create_dir_all(home)?;
+    for name in ["mpv.conf", "config"] {
+        if home.join(name).exists() {
+            return Err(std::io::Error::other(format!(
+                "{} must not be there",
+                home.join(name).display()
+            )));
+        }
+    }
+    for name in LINKED {
+        if *name == "scripts" {
+            continue;
+        }
+        let target = config.join(name);
+        let dst = home.join(name);
+        if target.is_dir() {
+            let _ = std::fs::remove_dir_all(&dst);
+            copy_dir_files(&target, &dst)?;
+        }
+    }
+    Ok(home.to_path_buf())
 }
 
 /// mpv options for running scripts, set before it starts.
@@ -267,7 +324,6 @@ pub fn options(s: &Settings) -> Vec<(&'static str, String)> {
     }
 }
 
-#[cfg_attr(not(unix), allow(unused_variables, unused_mut))]
 fn options_in(home: Option<PathBuf>, config: Option<PathBuf>) -> Vec<(&'static str, String)> {
     let mut out = vec![
         // They are loaded one by one, so each can be switched off.
@@ -276,20 +332,20 @@ fn options_in(home: Option<PathBuf>, config: Option<PathBuf>) -> Vec<(&'static s
         ("input-default-bindings", "yes".to_owned()),
         ("input-builtin-bindings", "no".to_owned()),
     ];
-    #[cfg(unix)]
     if let (Some(home), Some(config)) = (home, config) {
-        match (prepare_home(&home, &config), home.to_str()) {
-            (Ok(()), Some(dir)) => {
-                out.push(("config", "yes".to_owned()));
-                out.push(("config-dir", dir.to_owned()));
-                // With a configuration folder mpv would start caching and
-                // resuming there by itself.
-                for option in ["gpu-shader-cache", "icc-cache", "resume-playback"] {
-                    out.push((option, "no".to_owned()));
+        match prepare_home(&home, &config) {
+            Ok(dir) => {
+                if let Some(dir_str) = dir.to_str() {
+                    out.push(("config", "yes".to_owned()));
+                    out.push(("config-dir", dir_str.to_owned()));
+                    // With a configuration folder mpv would start caching and
+                    // resuming there by itself.
+                    for option in ["gpu-shader-cache", "icc-cache", "resume-playback"] {
+                        out.push((option, "no".to_owned()));
+                    }
                 }
             }
-            (Err(e), _) => log::warn!("scripts run without their options: {e}"),
-            _ => {}
+            Err(e) => log::warn!("scripts run without their options: {e}"),
         }
     }
     out
@@ -321,8 +377,16 @@ fn find(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// What mpv will call the script in `file`, when `others` run already.
-fn mpv_name(file: &str, others: &[String]) -> String {
-    let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+/// Only strips `.lua` for file scripts; directory scripts keep dots in their name.
+fn mpv_name_for(file: &str, is_dir: bool, others: &[String]) -> String {
+    let stem = if !is_dir {
+        match file.rsplit_once('.') {
+            Some((s, ext)) if ext.eq_ignore_ascii_case("lua") => s,
+            _ => file,
+        }
+    } else {
+        file
+    };
     let base: String = stem
         .chars()
         .flat_map(|c| {
@@ -343,6 +407,11 @@ fn mpv_name(file: &str, others: &[String]) -> String {
         .map(|i| format!("{base}{i}"))
         .find(|n| !taken(n))
         .unwrap_or(base)
+}
+
+#[cfg(test)]
+fn mpv_name(file: &str, others: &[String]) -> String {
+    mpv_name_for(file, false, others)
 }
 
 fn is_off(s: &Settings, file: &str) -> bool {
@@ -398,9 +467,10 @@ fn rescan(player: &Player, s: &Settings) {
                 .filter(|x| x.status == Status::Running)
                 .map(|x| x.name.clone())
                 .collect();
+            let is_dir = path.is_dir();
             let mut script = Script {
                 path,
-                name: mpv_name(&file, &others),
+                name: mpv_name_for(&file, is_dir, &others),
                 file,
                 status: Status::Off,
             };
@@ -525,11 +595,18 @@ fn bindings_from(list: &Value) -> Vec<Binding> {
         .iter()
         .filter_map(|b| {
             let owner = b.str_field("owner").filter(|o| !o.is_empty())?;
-            // "nonscalable script-binding hello/greet"
+            // "nonscalable script-binding hello/greet" or "script-binding hello/greet; show-text hi"
             let cmd = b.str_field("cmd")?;
-            let action = cmd
-                .split_once("script-binding ")
-                .map(|(_, a)| a.trim().trim_matches('"').to_owned())?;
+            let action = cmd.split_once("script-binding ").and_then(|(_, rest)| {
+                let rest = rest.trim_start();
+                let token = if let Some(quoted) = rest.strip_prefix('"') {
+                    quoted.split('"').next()?
+                } else {
+                    rest.split(|c: char| c.is_whitespace() || c == ';').next()?
+                };
+                let token = token.trim();
+                (!token.is_empty()).then(|| token.to_owned())
+            })?;
             // Sections of a script that are switched off (a closed menu).
             if b.get("priority")
                 .and_then(Value::as_i64)
@@ -566,25 +643,41 @@ pub enum Wanted {
     Forced,
 }
 
+fn active_prefix() -> Vec<String> {
+    CHORD.with_borrow_mut(|slot| {
+        if let Some((keys, at)) = slot {
+            if at.elapsed() <= CHORD_TIMEOUT {
+                return keys.clone();
+            }
+            *slot = None;
+        }
+        Vec::new()
+    })
+}
+
 /// `combo` as shortcuts.rs names it.
 pub fn wanted(combo: &str) -> Wanted {
     let key = mpv_key(combo);
-    let w = LAST.with_borrow(|last| decide(&key, last, &bindings()));
+    let prefix = active_prefix();
+    let w = decide(&key, &prefix, &bindings());
     if w == Wanted::No {
-        LAST.with_borrow_mut(String::clear);
+        CHORD.with_borrow_mut(|c| *c = None);
     }
     w
 }
 
-fn decide(key: &str, last: &str, bindings: &[Binding]) -> Wanted {
+fn decide(key: &str, prefix: &[String], bindings: &[Binding]) -> Wanted {
     let mut ordinary = false;
     // A key that types something, for scripts that take text.
     let typed = key.chars().count() == 1 || key == "SPACE" || key == "SHARP";
     for b in bindings {
-        // The next key of a sequence that has begun.
-        let follows = b.keys.windows(2).any(|w| w[0] == last && w[1] == key);
+        // The next key of a sequence whose full prefix has been pressed.
+        let follows = !prefix.is_empty()
+            && b.keys.len() > prefix.len()
+            && b.keys[..prefix.len()] == *prefix
+            && b.keys[prefix.len()] == key;
         let hit = b.keys[0] == key || (b.keys[0] == ANY && typed);
-        if b.forced && (hit || follows) || follows {
+        if (b.forced && (hit || follows)) || follows {
             return Wanted::Forced;
         }
         ordinary |= hit && !reserved(key);
@@ -594,6 +687,27 @@ fn decide(key: &str, last: &str, bindings: &[Binding]) -> Wanted {
     } else {
         Wanted::No
     }
+}
+
+fn advance_chord(prefix: &[String], key: &str, bindings: &[Binding]) -> Option<Vec<String>> {
+    let mut cand = prefix.to_vec();
+    cand.push(key.to_owned());
+    // Still a strict prefix of a longer multi-key chord: keep extending.
+    if bindings
+        .iter()
+        .any(|b| b.keys.len() > cand.len() && b.keys.starts_with(&cand))
+    {
+        return Some(cand);
+    }
+    // Completed a binding: reset the chord state.
+    if bindings.iter().any(|b| b.keys == cand) {
+        return None;
+    }
+    // Otherwise, if this single key starts a new multi-key chord, begin it.
+    if bindings.iter().any(|b| b.keys.len() > 1 && b.keys[0] == key) {
+        return Some(vec![key.to_owned()]);
+    }
+    None
 }
 
 /// Give a key press to the scripts. mpv repeats a held key by itself.
@@ -614,7 +728,11 @@ pub fn press(combo: &str) {
             log::warn!("{e}");
         }
     });
-    LAST.with_borrow_mut(|l| *l = key);
+    let prefix = active_prefix();
+    let next = advance_chord(&prefix, &key, &bindings());
+    CHORD.with_borrow_mut(|c| {
+        *c = next.map(|keys| (keys, Instant::now()));
+    });
 }
 
 /// A key was let go (any key: a lost release must not leave one held).
@@ -702,7 +820,7 @@ fn short_error(text: &str) -> String {
     let Some((place, what)) = t.split_once(": ") else {
         return t.to_owned();
     };
-    let file = place.rsplit('/').next().unwrap_or(place);
+    let file = place.rsplit(['/', '\\']).next().unwrap_or(place);
     match file.rsplit_once(':') {
         Some((f, line)) if line.chars().all(|c| c.is_ascii_digit()) => {
             format!("{f}, line {line}: {what}")
@@ -769,17 +887,62 @@ fn wait(ui: &AppWindow) {
     });
 }
 
+/// Cancels the shutdown watchdog when dropped once mpv finishes shutting down.
+pub struct ShutdownGuard {
+    cancel: Option<Arc<(Mutex<bool>, Condvar)>>,
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(pair) = self.cancel.take() {
+            let (lock, cv) = &*pair;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cv.notify_all();
+        }
+    }
+}
+
 /// Quitting: mpv waits for its scripts, so one that never returns would keep
 /// the player running without a window. Everything is saved by now.
-pub fn limit_shutdown() {
+/// Dropping the returned guard cancels the watchdog once shutdown finishes.
+pub fn limit_shutdown() -> ShutdownGuard {
     if SCRIPTS.with_borrow(|s| s.iter().all(|x| x.status != Status::Running)) {
-        return;
+        return ShutdownGuard { cancel: None };
     }
-    std::thread::spawn(|| {
-        std::thread::sleep(SHUTDOWN);
-        log::warn!("a script didn't stop; leaving without it");
-        std::process::exit(0);
-    });
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let pair2 = pair.clone();
+    let _ = std::thread::Builder::new()
+        .name("script-shutdown".into())
+        .spawn(move || {
+            let (lock, cv) = &*pair2;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = Instant::now() + SHUTDOWN;
+            while !*done {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (guard, res) = cv
+                    .wait_timeout(done, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                done = guard;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            if *done {
+                return;
+            }
+            log::warn!("a script didn't stop; leaving without it");
+            #[cfg(unix)]
+            // SAFETY: immediate termination avoids racing with libmpv's hung shutdown thread.
+            unsafe {
+                libc::_exit(0);
+            }
+            #[cfg(not(unix))]
+            std::process::exit(0);
+        });
+    ShutdownGuard { cancel: Some(pair) }
 }
 
 // -- the settings page -------------------------------------------------------
@@ -980,23 +1143,35 @@ mod tests {
             binding("g", "a/go", false),
             binding("SPACE", "a/space", false),
             binding("y-n", "a/seq", false),
+            binding("a-b-c", "a/tri", false),
             binding("ENTER", "menu/ok", true),
         ];
-        assert_eq!(decide("g", "", &b), Wanted::Ordinary);
-        assert_eq!(decide("h", "", &b), Wanted::No);
+        assert_eq!(decide("g", &[], &b), Wanted::Ordinary);
+        assert_eq!(decide("h", &[], &b), Wanted::No);
         // The player's own key stays the player's, unless a menu is open.
-        assert_eq!(decide("SPACE", "", &b), Wanted::No);
-        assert_eq!(decide("ENTER", "", &b), Wanted::Forced);
+        assert_eq!(decide("SPACE", &[], &b), Wanted::No);
+        assert_eq!(decide("ENTER", &[], &b), Wanted::Forced);
         // "n" is the player's, but not in the middle of a sequence.
-        assert_eq!(decide("y", "", &b), Wanted::Ordinary);
-        assert_eq!(decide("n", "", &b), Wanted::No);
-        assert_eq!(decide("n", "y", &b), Wanted::Forced);
+        assert_eq!(decide("y", &[], &b), Wanted::Ordinary);
+        assert_eq!(decide("n", &[], &b), Wanted::No);
+        assert_eq!(decide("n", &["y".into()], &b), Wanted::Forced);
+        // 3-key chord requires the full prefix ("a", "b"), not just "b".
+        assert_eq!(decide("c", &["b".into()], &b), Wanted::No);
+        assert_eq!(decide("c", &["a".into(), "b".into()], &b), Wanted::Forced);
+        // Completing a chord resets the active prefix.
+        assert_eq!(advance_chord(&[], "y", &b), Some(vec!["y".into()]));
+        assert_eq!(advance_chord(&["y".into()], "n", &b), None);
+        assert_eq!(
+            advance_chord(&["a".into()], "b", &b),
+            Some(vec!["a".into(), "b".into()])
+        );
+        assert_eq!(advance_chord(&["a".into(), "b".into()], "c", &b), None);
         // A script that takes text gets what types, not Ctrl+Q.
         let text = [binding(ANY, "console/text", true)];
-        assert_eq!(decide("k", "", &text), Wanted::Forced);
-        assert_eq!(decide("SPACE", "", &text), Wanted::Forced);
-        assert_eq!(decide("Ctrl+q", "", &text), Wanted::No);
-        assert_eq!(decide("ESC", "", &text), Wanted::No);
+        assert_eq!(decide("k", &[], &text), Wanted::Forced);
+        assert_eq!(decide("SPACE", &[], &text), Wanted::Forced);
+        assert_eq!(decide("Ctrl+q", &[], &text), Wanted::No);
+        assert_eq!(decide("ESC", &[], &text), Wanted::No);
     }
 
     /// Every key app.slint acts on is in `RESERVED`.
@@ -1045,6 +1220,8 @@ mod tests {
         assert_eq!(mpv_name("hello.lua", &[]), "hello");
         assert_eq!(mpv_name("my script-2.lua", &[]), "my_script_2");
         assert_eq!(mpv_name("folder", &[]), "folder");
+        assert_eq!(mpv_name_for("my.plugin", true, &[]), "my_plugin");
+        assert_eq!(mpv_name_for("my.lua", true, &[]), "my_lua");
         assert_eq!(mpv_name("é.lua", &[]), "__");
         assert_eq!(mpv_name("stats.lua", &[]), "stats2");
         assert_eq!(mpv_name("a b.lua", &["a_b".into(), "a_b2".into()]), "a_b3");
@@ -1057,6 +1234,12 @@ mod tests {
                 "Lua error: .../super-media-player/scripts/bad.lua:1: syntax error near 'is'"
             ),
             "bad.lua, line 1: syntax error near 'is'"
+        );
+        assert_eq!(
+            short_error(
+                r"Lua error: C:\Users\me\AppData\Roaming\super-media-player\scripts\bad.lua:12: boom"
+            ),
+            "bad.lua, line 12: boom"
         );
         assert_eq!(
             short_error("Could not read file.\n"),

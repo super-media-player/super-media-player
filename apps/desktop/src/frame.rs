@@ -200,11 +200,13 @@ struct Gl {
     attach_shader: unsafe extern "C" fn(u32, u32),
     link_program: unsafe extern "C" fn(u32),
     get_programiv: unsafe extern "C" fn(u32, u32, *mut i32),
+    delete_program: unsafe extern "C" fn(u32),
     use_program: unsafe extern "C" fn(u32),
     get_uniform_location: unsafe extern "C" fn(u32, *const c_char) -> i32,
     uniform_1f: unsafe extern "C" fn(i32, f32),
     uniform_2f: unsafe extern "C" fn(i32, f32, f32),
     gen_vertex_arrays: unsafe extern "C" fn(i32, *mut u32),
+    delete_vertex_arrays: unsafe extern "C" fn(i32, *const u32),
     bind_vertex_array: unsafe extern "C" fn(u32),
     draw_arrays_instanced: unsafe extern "C" fn(u32, i32, i32, i32),
 }
@@ -246,11 +248,13 @@ impl Corners {
                 attach_shader: f(get(c"glAttachShader"))?,
                 link_program: f(get(c"glLinkProgram"))?,
                 get_programiv: f(get(c"glGetProgramiv"))?,
+                delete_program: f(get(c"glDeleteProgram"))?,
                 use_program: f(get(c"glUseProgram"))?,
                 get_uniform_location: f(get(c"glGetUniformLocation"))?,
                 uniform_1f: f(get(c"glUniform1f"))?,
                 uniform_2f: f(get(c"glUniform2f"))?,
                 gen_vertex_arrays: f(get(c"glGenVertexArrays"))?,
+                delete_vertex_arrays: f(get(c"glDeleteVertexArrays"))?,
                 bind_vertex_array: f(get(c"glBindVertexArray"))?,
                 draw_arrays_instanced: f(get(c"glDrawArraysInstanced"))?,
             };
@@ -263,8 +267,14 @@ impl Corners {
                 "#version 150\n"
             };
             let program = (gl.create_program)();
+            if program == 0 {
+                return None;
+            }
             for (kind, body) in [(GL_VERTEX_SHADER, VERTEX), (GL_FRAGMENT_SHADER, FRAGMENT)] {
-                let source = CString::new(format!("{head}{body}")).ok()?;
+                let Ok(source) = CString::new(format!("{head}{body}")) else {
+                    (gl.delete_program)(program);
+                    return None;
+                };
                 let shader = (gl.create_shader)(kind);
                 (gl.shader_source)(shader, 1, &source.as_ptr(), std::ptr::null());
                 (gl.compile_shader)(shader);
@@ -274,6 +284,7 @@ impl Corners {
                 (gl.delete_shader)(shader);
                 if ok == 0 {
                     log::info!("rounded window corners: the shader doesn't compile here");
+                    (gl.delete_program)(program);
                     return None;
                 }
             }
@@ -282,6 +293,7 @@ impl Corners {
             (gl.get_programiv)(program, GL_LINK_STATUS, &mut ok);
             if ok == 0 {
                 log::info!("rounded window corners: the shader doesn't link here");
+                (gl.delete_program)(program);
                 return None;
             }
             let mut vao = 0;
@@ -299,6 +311,9 @@ impl Corners {
     /// Round the corners of a `w`×`h` window by `r` pixels. The GL state is
     /// left as it was.
     pub fn draw(&self, w: i32, h: i32, r: f32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
         let gl = &self.gl;
         let int = |name| {
             let mut v = 0i32;
@@ -352,6 +367,21 @@ impl Corners {
                 .zip(was)
                 .filter(|(_, on)| *on)
                 .for_each(|(c, _)| (gl.enable)(*c));
+        }
+    }
+}
+
+impl Drop for Corners {
+    fn drop(&mut self) {
+        // SAFETY: `program` and `vao` were created in this GL context and are
+        // released during `RenderingTeardown` while the context is current.
+        unsafe {
+            if self.vao != 0 {
+                (self.gl.delete_vertex_arrays)(1, &self.vao);
+            }
+            if self.program != 0 {
+                (self.gl.delete_program)(self.program);
+            }
         }
     }
 }
