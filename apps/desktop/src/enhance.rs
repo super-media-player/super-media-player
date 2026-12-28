@@ -135,7 +135,13 @@ fn shader_dir() -> Option<PathBuf> {
 fn write_chain(mode: &str, split: Option<f64>) -> Result<Vec<PathBuf>, String> {
     let dir = shader_dir().ok_or("no cache folder")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let split = split.map(|s| if s.is_finite() { s.clamp(0.0, 1.0) } else { 0.5 });
+    let split = split.map(|s| {
+        if s.is_finite() {
+            s.clamp(0.0, 1.0)
+        } else {
+            0.5
+        }
+    });
     chain(mode)
         .iter()
         .map(|name| {
@@ -145,7 +151,11 @@ fn write_chain(mode: &str, split: Option<f64>) -> Result<Vec<PathBuf>, String> {
                 .map(|(_, s)| *s)
                 .ok_or("missing shader")?;
             let (file, text) = match split {
-                Some(s) => (format!("split-{name}"), with_split(src, s)),
+                // mpv reads each file once: another split needs another name.
+                Some(s) => (
+                    format!("split-{:04}-{name}", (s * 1000.0).round() as u32),
+                    with_split(src, s),
+                ),
                 None => (name.to_string(), src.to_owned()),
             };
             let path = dir.join(file);
@@ -164,7 +174,7 @@ pub fn apply(player: &Player, mode: &str, split: Option<f64>) -> Result<(), Stri
     player
         .command(&["change-list", "glsl-shaders", "clr", ""])
         .map_err(|e| e.to_string())?;
-    for p in paths {
+    for p in &paths {
         player
             .command(&[
                 "change-list",
@@ -174,7 +184,25 @@ pub fn apply(player: &Player, mode: &str, split: Option<f64>) -> Result<(), Stri
             ])
             .map_err(|e| e.to_string())?;
     }
+    if split.is_some() {
+        remove_old_splits(&paths);
+    }
     Ok(())
+}
+
+/// Dragging the line leaves a file for each place it was at.
+fn remove_old_splits(used: &[PathBuf]) {
+    let Some(files) = shader_dir().and_then(|d| std::fs::read_dir(d).ok()) else {
+        return;
+    };
+    for path in files.flatten().map(|f| f.path()) {
+        let split = path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("split-"));
+        if split && !used.contains(&path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// A split across the window (0..1) as a split across the picture, which
@@ -297,5 +325,19 @@ mod tests {
                 .unwrap_or(0);
             assert_eq!(n, chain(mode).len(), "{mode}");
         }
+        // The line dragged: a new name, or mpv shows the old file.
+        let shaders = || p.get_string("glsl-shaders").unwrap_or_default();
+        let mode = crate::settings::ENHANCE
+            .iter()
+            .find(|m| !chain(m).is_empty())
+            .unwrap();
+        apply(&p, mode, Some(0.5)).unwrap();
+        let before = shaders();
+        apply(&p, mode, Some(0.2)).unwrap();
+        assert_ne!(before, shaders());
+        let old = shader_dir()
+            .unwrap()
+            .join(format!("split-0500-{}", chain(mode)[0]));
+        assert!(!old.exists());
     }
 }

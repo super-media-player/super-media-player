@@ -95,11 +95,6 @@ const PACKAGE: &str = "-android-x86_64.apk";
 #[cfg(not(target_arch = "x86_64"))]
 const PACKAGE: &str = "-android-arm64-v8a.apk";
 
-fn is_allowed_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
-}
-
 /// A part of the online video was refused: see in a moment which one.
 fn look_for_missing() {
     slint::Timer::single_shot(refused::SETTLE, || {
@@ -394,7 +389,7 @@ pub fn play_opened() {
             }
             return;
         }
-        if opened.fd.is_none() && !is_allowed_url(&opened.url) {
+        if opened.fd.is_none() && !online::is_safe_url(&opened.url) {
             log::warn!("rejected unsupported URL scheme");
             if app.ui.get_loaded() && !app.current.borrow().key.is_empty() {
                 app.message("This link can't be opened", 2500);

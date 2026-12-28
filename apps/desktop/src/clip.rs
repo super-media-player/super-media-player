@@ -180,6 +180,7 @@ pub fn run(job: &Job, cancel: &AtomicBool, progress: impl Fn(f32)) -> Result<Pat
 /// The user's Videos folder (XDG), else their home folder.
 pub fn videos_dir() -> PathBuf {
     crate::process::videos_dir()
+        .filter(|d| d.is_dir())
         .or_else(crate::process::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
 }

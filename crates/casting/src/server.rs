@@ -22,9 +22,11 @@ const MAX_ENCODERS: usize = 3;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Total time allowed for a client to send request headers.
 const HEADER_READ_DEADLINE: Duration = Duration::from_secs(10);
-/// Write-stall limits so unresponsive peers cannot hold slots forever.
+/// So unresponsive peers cannot hold slots forever. Only for headers: a
+/// paused TV takes nothing more of the film for as long as it is paused.
 const HEADER_WRITE_STALL: Duration = Duration::from_secs(5);
-const BODY_WRITE_STALL: Duration = Duration::from_secs(30);
+/// How long the source of a film may give nothing.
+const BODY_READ_STALL: Duration = Duration::from_secs(30);
 
 /// Text made when first asked for (subtitles read out of a film).
 pub type Lazy = Arc<OnceLock<Vec<u8>>>;
@@ -114,11 +116,6 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         self.clear();
-        // Wake the blocking accept() loop.
-        let _ = TcpStream::connect_timeout(
-            &SocketAddr::new(self.ip, self.port),
-            Duration::from_millis(200),
-        );
         // Moments: then the port is free for the next device.
         if let Some(t) = self.listener.take() {
             let _ = t.join();
@@ -146,6 +143,9 @@ impl Server {
             .or_else(|_| TcpListener::bind((ip, 0)))
             .map_err(|e| format!("couldn't open a port ({e})"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        // So it notices `stop` by itself: when the network has changed, nothing
+        // can connect to this address any more to wake it.
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let shared = Arc::new(Shared {
             token: crate::net::secret(),
             items: Mutex::default(),
@@ -157,16 +157,11 @@ impl Server {
         let thread = std::thread::Builder::new()
             .name("cast-server".into())
             .spawn(move || {
-                loop {
+                while !sh.stop.load(Ordering::Acquire) {
                     let Ok((stream, _)) = listener.accept() else {
-                        if sh.stop.load(Ordering::Acquire) {
-                            break;
-                        }
+                        std::thread::sleep(Duration::from_millis(50));
                         continue;
                     };
-                    if sh.stop.load(Ordering::Acquire) {
-                        break;
-                    }
                     if sh.clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
                         sh.clients.fetch_sub(1, Ordering::AcqRel);
                         continue;
@@ -509,7 +504,7 @@ fn live(out: &mut Out, job: &Job, item: &Item, chunks: bool, extra: &str) -> std
     out.copy(&mut enc)?;
     out.chunked = false;
     // Only reached when all of it was sent.
-    out.write_with_limit(b"0\r\n\r\n", HEADER_WRITE_STALL)
+    out.write(b"0\r\n\r\n")
 }
 
 /// Pass another server's file on (radio, podcasts, a NAS), with the parts
@@ -547,14 +542,13 @@ fn relay(
             .build()
             .call()
     };
-    let mut resp = match send(head_only) {
-        Ok(r) if head_only && r.status().as_u16() == 405 => match send(false) {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!("cast: {url}: {e}");
-                return out.head("502 Bad Gateway", "text/plain", Some(0), "");
-            }
-        },
+    // Many servers refuse HEAD, each in its own way, and answer GET.
+    let answer = match send(head_only) {
+        Ok(r) if r.status().is_success() => Ok(r),
+        _ if head_only => send(false),
+        other => other,
+    };
+    let mut resp = match answer {
         Ok(r) => r,
         Err(e) => {
             log::warn!("cast: {url}: {e}");
@@ -635,8 +629,13 @@ impl Out {
         self.write_with_limit(h.as_bytes(), HEADER_WRITE_STALL)
     }
 
-    /// Write all of `data`, aborting if cancelled/stopped or if the peer
-    /// makes no progress for `stall_limit`.
+    /// Write all of `data`, however long the TV is paused, unless it is
+    /// called off.
+    fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.write_with_limit(data, Duration::MAX)
+    }
+
+    /// The same, but the TV must take some of it every `stall_limit`.
     fn write_with_limit(&mut self, mut data: &[u8], stall_limit: Duration) -> std::io::Result<()> {
         let mut last_progress = Instant::now();
         while !data.is_empty() {
@@ -670,17 +669,17 @@ impl Out {
             match from.read(&mut buf) {
                 Ok(0) => return Ok(()),
                 Ok(n) if self.chunked => {
+                    self.write(format!("{n:x}\r\n").as_bytes())?;
+                    self.write(&buf[..n])?;
+                    self.write(b"\r\n")?;
                     last_read = Instant::now();
-                    self.write_with_limit(format!("{n:x}\r\n").as_bytes(), BODY_WRITE_STALL)?;
-                    self.write_with_limit(&buf[..n], BODY_WRITE_STALL)?;
-                    self.write_with_limit(b"\r\n", BODY_WRITE_STALL)?;
                 }
                 Ok(n) => {
+                    self.write(&buf[..n])?;
                     last_read = Instant::now();
-                    self.write_with_limit(&buf[..n], BODY_WRITE_STALL)?;
                 }
                 Err(e) if waiting(&e) => {
-                    if last_read.elapsed() >= BODY_WRITE_STALL {
+                    if last_read.elapsed() >= BODY_READ_STALL {
                         return Err(ErrorKind::TimedOut.into());
                     }
                 }
@@ -796,6 +795,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Takes 35 seconds: cargo test -p casting -- --ignored paused_tv
+    #[test]
+    #[ignore]
+    fn a_paused_tv_gets_the_rest() {
+        let file = std::env::temp_dir().join(format!("smp-pause-{}", std::process::id()));
+        // More than the network's buffers hold.
+        let size = 64 << 20;
+        std::fs::write(&file, vec![7u8; size]).unwrap();
+        let server = Server::start("127.0.0.1:9".parse().unwrap()).unwrap();
+        let url = server.add("1/a", Item::new(Content::File(file.clone()), "video/mp4"));
+        let (host, path) = url
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        let mut s = TcpStream::connect(host).unwrap();
+        write!(s, "GET /{path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        std::thread::sleep(Duration::from_secs(35));
+        let mut all = Vec::new();
+        s.read_to_end(&mut all).unwrap();
+        assert!(all.len() > size, "{}", all.len());
+        // And a paused one doesn't hold up the end.
+        let mut s = TcpStream::connect(host).unwrap();
+        write!(s, "GET /{path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let t = Instant::now();
+        drop(server);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        let _ = std::fs::remove_file(file);
+    }
+
     #[test]
     fn ct_eq_and_request_limits() {
         assert!(ct_eq(b"abcdef", b"abcdef"));
@@ -840,7 +870,15 @@ mod tests {
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let up_addr = upstream.local_addr().unwrap();
         let t = std::thread::spawn(move || {
-            for _ in 0..3 {
+            // Refused in several ways, then the 416.
+            let mut refusals = [
+                "405 Method Not Allowed",
+                "403 Forbidden",
+                "501 Not Implemented",
+            ]
+            .into_iter()
+            .cycle();
+            for _ in 0..7 {
                 let Ok((mut s, _)) = upstream.accept() else {
                     break;
                 };
@@ -848,7 +886,8 @@ mod tests {
                 if req.method == "HEAD" {
                     let _ = write!(
                         s,
-                        "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n"
+                        "HTTP/1.1 {}\r\nContent-Length: 0\r\n\r\n",
+                        refusals.next().unwrap()
                     );
                 } else if req.range.as_deref() == Some("bytes=999-") {
                     let _ = write!(
@@ -871,17 +910,19 @@ mod tests {
                 "audio/mpeg",
             ),
         );
-        // HEAD falls back to GET on upstream 405 and returns 200 with empty body.
+        // HEAD falls back to GET when refused and returns 200 with empty body.
         let rest = url.strip_prefix("http://").unwrap();
         let (host, path) = rest.split_once('/').unwrap();
-        let mut s = TcpStream::connect(host).unwrap();
-        write!(s, "HEAD /{path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-        let mut all = Vec::new();
-        s.read_to_end(&mut all).unwrap();
-        let cut = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-        let head_resp = String::from_utf8_lossy(&all[..cut]);
-        assert!(head_resp.starts_with("HTTP/1.1 200"), "{head_resp}");
-        assert!(all[cut + 4..].is_empty());
+        for _ in 0..3 {
+            let mut s = TcpStream::connect(host).unwrap();
+            write!(s, "HEAD /{path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            let mut all = Vec::new();
+            s.read_to_end(&mut all).unwrap();
+            let cut = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head_resp = String::from_utf8_lossy(&all[..cut]);
+            assert!(head_resp.starts_with("HTTP/1.1 200"), "{head_resp}");
+            assert!(all[cut + 4..].is_empty());
+        }
 
         // Upstream 416 is propagated with Content-Range.
         let (h, _) = get(&url, "Range: bytes=999-\r\n");

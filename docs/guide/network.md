@@ -23,7 +23,9 @@ Many NAS boxes, routers and programs (Jellyfin, Plex, MiniDLNA) share media by D
    | WebDAV | `davs://cloud.example/files` |
 
 2. Type the user name and password, if it has one, and press **Connect**.
-3. Walk through the folders as if they were on your disk.
+3. The first time, an SSH server shows its fingerprint and the player asks if you trust it.
+   Compare it with the server's own if you can, then press **Trust and connect**.
+4. Walk through the folders as if they were on your disk.
 
 The password is only used for connecting; the player doesn't keep it. This needs gvfs,
 which Ubuntu and most GNOME-based desktops already have.

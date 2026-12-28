@@ -67,7 +67,9 @@ pub fn find_ytdlp() -> Option<PathBuf> {
             candidates.push(dir.join(exe_name()));
         }
     }
-    candidates.into_iter().find(|p| crate::process::is_executable(p))
+    candidates
+        .into_iter()
+        .find(|p| crate::process::is_executable(p))
 }
 
 /// QuickJS, which runs the JavaScript of YouTube's pages for yt-dlp: the one
@@ -126,8 +128,7 @@ fn hex(bytes: &[u8]) -> String {
 
 fn latest_ytdlp_tag() -> Result<String, String> {
     let json = String::from_utf8(get(YTDLP_LATEST_API, 1 << 20)?).map_err(|_| "bad reply")?;
-    let val: serde_json::Value =
-        serde_json::from_str(&json).map_err(|_| "bad reply".to_owned())?;
+    let val: serde_json::Value = serde_json::from_str(&json).map_err(|_| "bad reply".to_owned())?;
     let tag = val
         .get("tag_name")
         .and_then(serde_json::Value::as_str)
@@ -220,7 +221,8 @@ fn download_ytdlp_to(dest: &Path, tag: &str) -> Result<(), String> {
             file.write_all(&buf[..n])
                 .map_err(|e| format!("{}: {e}", tmp.display()))?;
         }
-        file.flush().map_err(|e| format!("{}: {e}", tmp.display()))?;
+        file.flush()
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
         Ok(hex(&hasher.finalize()))
     })();
     drop(file);
@@ -247,7 +249,9 @@ fn download_ytdlp_to(dest: &Path, tag: &str) -> Result<(), String> {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
                     last_err = Some(e);
-                    std::thread::sleep(std::time::Duration::from_millis(15 * u64::from(attempt + 1)));
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        15 * u64::from(attempt + 1),
+                    ));
                 }
                 Err(e) => {
                     last_err = Some(e);
@@ -352,7 +356,7 @@ pub fn auto_update() -> AutoUpdate {
         }
     }
     let have_keydb = settings::aacs_keydb().is_some_and(|p| p.exists());
-    if have_keydb && KEYDB_URL.starts_with("https://") && check_due("keydb", KEYDB_CHECK_DAYS) {
+    if have_keydb && check_due("keydb", KEYDB_CHECK_DAYS) {
         match install_keydb() {
             Ok(_) => {
                 result.keydb = true;

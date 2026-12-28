@@ -66,8 +66,8 @@ fn describe(location: &str, peer: IpAddr) -> Result<Server, String> {
     let valid_loc = validate_lan_url(location, Some(peer))
         .ok_or_else(|| "rejected non-LAN server address".to_owned())?;
     let xml = get_text(&valid_loc)?;
-    let server =
-        parse_description(&xml, &valid_loc).ok_or_else(|| "no ContentDirectory service".to_owned())?;
+    let server = parse_description(&xml, &valid_loc)
+        .ok_or_else(|| "no ContentDirectory service".to_owned())?;
     if validate_lan_url(&server.control, Some(peer)).is_none() {
         return Err("rejected non-LAN ContentDirectory URL".into());
     }
@@ -313,7 +313,9 @@ pub fn is_share(uri: &str) -> bool {
 /// every share then fails with "Operation not supported".
 fn gio() -> Command {
     let mut c = crate::process::command("gio");
-    c.env("LC_ALL", "C");
+    // Its prompts in English, and folder names whole ("C" alone prints "?"
+    // for letters outside of ASCII).
+    c.env("LC_ALL", "C.UTF-8").env_remove("LANGUAGE");
     if std::env::var_os("SNAP").is_some()
         || std::env::var("GIO_MODULE_DIR").is_ok_and(|d| d.contains("/snap/"))
     {
@@ -322,9 +324,64 @@ fn gio() -> Command {
     c
 }
 
+/// Why a share wasn't mounted.
+#[derive(Debug, PartialEq)]
+pub enum MountError {
+    Failed(String),
+    /// The server can't be vouched for (SSH, the first time) and the user
+    /// has to decide: what gvfs says about it, with its fingerprint.
+    Untrusted(String),
+}
+
+impl From<String> for MountError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<&str> for MountError {
+    fn from(e: &str) -> Self {
+        Self::Failed(e.to_owned())
+    }
+}
+
+/// gio's question about a server it doesn't know: the text, and the number
+/// of the answer that goes on.
+fn trust_question(seen: &str) -> (String, Option<u32>) {
+    let mut text = Vec::new();
+    let mut accept = None;
+    for line in seen.lines().map(str::trim) {
+        let option = line
+            .strip_prefix('[')
+            .and_then(|l| l.split_once("] "))
+            .and_then(|(n, what)| Some((n.parse::<u32>().ok()?, what.to_lowercase())));
+        match option {
+            Some((n, what)) => {
+                let goes_on = !["cancel", "no", "abort"]
+                    .iter()
+                    .any(|w| what.split_whitespace().next() == Some(w));
+                if goes_on && accept.is_none() {
+                    accept = Some(n);
+                }
+            }
+            None if line.to_lowercase().starts_with("choice") => {}
+            None if line.is_empty() => {}
+            None => text.push(line),
+        }
+    }
+    (text.join("\n"), accept)
+}
+
 /// Mount `uri` (answering gio's prompts with `user` / `password`), then
-/// return the local folder gvfs shows it as.
-pub fn mount(uri: &str, user: &str, password: &str) -> Result<PathBuf, String> {
+/// return the local folder gvfs shows it as. `trusted`: what the user was
+/// asked about this server ([`MountError::Untrusted`]) and agreed to. If it
+/// says anything else now, such as another fingerprint, they are asked again.
+pub fn mount(
+    uri: &str,
+    user: &str,
+    password: &str,
+    trusted: Option<&str>,
+) -> Result<PathBuf, MountError> {
     if uri.contains(['\r', '\n', '\0']) {
         return Err("Invalid share address".into());
     }
@@ -352,6 +409,7 @@ pub fn mount(uri: &str, user: &str, password: &str) -> Result<PathBuf, String> {
         String::from_utf8_lossy(&buf).into_owned()
     });
     let (user, password) = (user.to_owned(), password.to_owned());
+    let trusted = trusted.map(str::to_owned);
     // Read gio's prompts as they come and answer each one.
     let reader = std::thread::spawn(move || {
         let mut raw = Vec::new();
@@ -371,17 +429,17 @@ pub fn mount(uri: &str, user: &str, password: &str) -> Result<PathBuf, String> {
             if !last.trim_end().ends_with(':') {
                 continue;
             }
-            if last.contains("choice")
-                || last.contains("log in anyway")
-                || last.contains("identity")
-                || last.contains("certificate")
-                || last.contains("fingerprint")
-            {
-                // Never auto-trust unknown SSH host keys or TLS certificates.
-                trust_prompt = Some(seen.trim().to_owned());
-                break;
-            }
-            let answer = if last.contains("password") {
+            let answer = if last.contains("choice") {
+                // Unknown SSH host keys and TLS certificates: for the user.
+                let (question, accept) = trust_question(&seen);
+                match accept.filter(|_| trusted.as_ref() == Some(&question)) {
+                    Some(n) => n.to_string(),
+                    None => {
+                        trust_prompt = Some(question);
+                        break;
+                    }
+                }
+            } else if last.contains("password") {
                 asked_password += 1;
                 // Asked again: the password was wrong; stop rather than loop.
                 if asked_password > 1 {
@@ -418,9 +476,7 @@ pub fn mount(uri: &str, user: &str, password: &str) -> Result<PathBuf, String> {
     let (out, trust_prompt) = reader.join().unwrap_or_default();
     let err = stderr_reader.join().unwrap_or_default();
     if let Some(prompt) = trust_prompt {
-        return Err(format!(
-            "Couldn't verify the host identity for {uri}. Verify and trust this host first (e.g. in your file manager or SSH) before connecting.\n{prompt}"
-        ));
+        return Err(MountError::Untrusted(prompt));
     }
     match status {
         Some(s) if s.success() => {}
@@ -443,11 +499,13 @@ pub fn mount(uri: &str, user: &str, password: &str) -> Result<PathBuf, String> {
                 } else {
                     msg
                 }
-            ));
+            )
+            .into());
         }
-        None => return Err(format!("Connecting to {uri} took too long")),
+        None => return Err(format!("Connecting to {uri} took too long").into()),
     }
-    local_path(uri).ok_or_else(|| format!("Connected to {uri}, but gvfs shows no folder for it"))
+    local_path(uri)
+        .ok_or_else(|| format!("Connected to {uri}, but gvfs shows no folder for it").into())
 }
 
 /// The folder gvfs shows a mounted share as.
@@ -495,6 +553,51 @@ pub fn list_dir(dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn asks_about_unknown_servers() {
+        // As gio 2.80 with gvfs 1.54 asks.
+        let ssh = "Identity Verification Failed\nVerifying the identity of “nas (10.0.0.2)” failed, \
+                   this happens when you log in to a computer the first time.\n\n\
+                   The identity sent by the remote computer is “SHA256:KhD5”. If you want to be \
+                   absolutely sure it is safe to continue, contact the system administrator.\n\
+                   [1] Log In Anyway\n[2] Cancel Login\nChoice: ";
+        let (text, accept) = trust_question(ssh);
+        assert!(text.contains("SHA256:KhD5") && !text.contains("Choice"));
+        assert!(!text.contains("Log In"));
+        assert_eq!(accept, Some(1));
+        assert_eq!(
+            trust_question("Sure?\n[1] No\n[2] Yes\nChoice: ").1,
+            Some(2)
+        );
+        assert_eq!(trust_question("Sure?\n[1] Cancel\nChoice: ").1, None);
+    }
+
+    /// Against a real SSH server that is not known yet:
+    /// SMP_SFTP_TEST=sftp://me@host/ cargo test -- --ignored live_sftp
+    #[test]
+    #[ignore]
+    fn live_sftp() {
+        let uri = std::env::var("SMP_SFTP_TEST").unwrap();
+        let ask = |trusted: Option<&str>| mount(&uri, "", "", trusted);
+        let Err(MountError::Untrusted(question)) = ask(None) else {
+            panic!("not asked");
+        };
+        println!("{question}");
+        assert!(question.contains("SHA256:"));
+        // Agreed to something else: asked again.
+        let other = question.replace("SHA256:", "SHA256:x");
+        assert_eq!(
+            ask(Some(&other)),
+            Err(MountError::Untrusted(question.clone()))
+        );
+        // (Without FUSE there is no folder, but it is connected.)
+        match ask(Some(&question)) {
+            Ok(_) => {}
+            Err(MountError::Failed(e)) => assert!(e.starts_with("Connected to"), "{e}"),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
     /// Against a media server on the network (scratch fake_dlna.py, or a
     /// real one): cargo test -- --ignored live_dlna
     #[test]
@@ -517,7 +620,9 @@ mod tests {
     #[test]
     #[ignore]
     fn mount_failure_is_reported() {
-        let e = mount("smb://192.0.2.1/nothing", "", "").unwrap_err();
+        let Err(MountError::Failed(e)) = mount("smb://192.0.2.1/nothing", "", "", None) else {
+            panic!("no failure");
+        };
         println!("{e}");
         assert!(
             e.starts_with("Couldn't connect") || e.contains("too long"),

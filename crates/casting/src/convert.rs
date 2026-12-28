@@ -113,7 +113,7 @@ enum Place {
 
 /// Streaming URI schemes FFmpeg is allowed to open directly as `Place::Pieces`.
 const STREAM_SCHEMES: &[&str] = &[
-    "http", "https", "rtsp", "rtmp", "rtmps", "mms", "mmsh", "srt",
+    "http", "https", "rtsp", "rtmp", "rtmps", "mms", "mmsh", "srt", "udp", "rtp",
 ];
 
 impl Source {
@@ -624,7 +624,7 @@ fn input(path: &str) -> String {
 
 /// Allowed FFmpeg input protocols for remote URLs (blocks `file:`, `concat:`, etc.).
 const REMOTE_PROTOCOL_WHITELIST: &str =
-    "http,https,tcp,tls,crypto,rtsp,rtmp,rtmps,mms,mmsh,srt,data";
+    "http,https,httpproxy,tcp,tls,crypto,rtsp,rtp,udp,rtmp,rtmps,mms,mmsh,srt,data";
 
 /// Options for FFmpeg to open `path`, which come before it.
 fn input_options(src: &Source, path: &str) -> Vec<String> {
@@ -641,11 +641,11 @@ fn input_options(src: &Source, path: &str) -> Vec<String> {
     if !(is_http || is_https) {
         return a;
     }
-    if is_https {
+    // Without a list of its own, the player doesn't check certificates
+    // either: a NAS with a self-signed one plays, so it casts too.
+    if is_https && let Some(f) = TOOLS.get().and_then(|t| t.certificates.as_ref()) {
         a.extend(["-tls_verify".into(), "1".into()]);
-        if let Some(f) = TOOLS.get().and_then(|t| t.certificates.as_ref()) {
-            a.extend(["-ca_file".into(), f.to_string_lossy().into_owned()]);
-        }
+        a.extend(["-ca_file".into(), f.to_string_lossy().into_owned()]);
     }
     // YouTube's servers send one long answer about as slowly as it plays, and
     // parts of it ten times faster. (Older FFmpegs can't ask for parts.)
@@ -690,8 +690,8 @@ pub fn keyframe_near(src: &Source, start: f64, from: f64) -> Option<f64> {
     }
     // Read so many seconds on. Over the internet that takes a while, and the
     // keyframe before `start` comes along anyway.
-    let far = (src.path.starts_with("http://") || src.path.starts_with("https://"))
-        && src.file.is_none();
+    let far =
+        (src.path.starts_with("http://") || src.path.starts_with("https://")) && src.file.is_none();
     let on = if far { 5 } else { 12 };
     let text = run_text(
         crate::command(program("ffprobe")?)
@@ -1621,7 +1621,10 @@ mod tests {
             Some("00:00:00,000 --> 00:00:02,500")
         );
         assert_eq!(decode(b"caf\xe9"), "café");
-        assert_eq!(decode(&[0x80, 0x93, 0x94, 0x97, 0x85]), "€\u{201C}\u{201D}—…");
+        assert_eq!(
+            decode(&[0x80, 0x93, 0x94, 0x97, 0x85]),
+            "€\u{201C}\u{201D}—…"
+        );
         assert_eq!(decode(&[0xFF, 0xFE, b'h', 0, b'i', 0]), "hi");
         assert_eq!(parse_cues(&write_cues(&c, 0.0, false)), c);
         assert_eq!(strip_markup("x < 5"), "x < 5");
@@ -1641,7 +1644,7 @@ mod tests {
             ("X-Nul".into(), "a\0b".into()),
         ];
         let https_opts = input_options(&s, "https://example.com/a.m3u8");
-        assert!(https_opts.windows(2).any(|w| w == ["-tls_verify", "1"]));
+        assert!(!https_opts.iter().any(|x| x == "-tls_verify"));
         assert!(https_opts.iter().any(|x| x == "-protocol_whitelist"));
         let hdr_idx = https_opts.iter().position(|x| x == "-headers").unwrap();
         assert_eq!(https_opts[hdr_idx + 1], "Referer: https://example.com\r\n");
@@ -1649,6 +1652,10 @@ mod tests {
         let rtsp_opts = input_options(&s, "rtsp://192.168.1.10/live");
         assert!(rtsp_opts.iter().any(|x| x == "-protocol_whitelist"));
         assert!(!rtsp_opts.iter().any(|x| x == "-tls_verify"));
+        // The picture of an RTSP camera comes over these.
+        let allowed: Vec<&str> = REMOTE_PROTOCOL_WHITELIST.split(',').collect();
+        assert!(allowed.contains(&"udp") && allowed.contains(&"rtp"));
+        assert!(!allowed.contains(&"file"));
 
         s.path = "rtsp://192.168.1.10/live".into();
         assert_eq!(s.place(), Ok(Place::Pieces));
@@ -1683,7 +1690,10 @@ mod tests {
             sink: &sink,
         };
         let p = auto(&film("h264", "truehd", "mkv"), &tv, 0);
-        assert_eq!((p.container, p.mime.as_str()), (Container::Mp4, "video/mp4"));
+        assert_eq!(
+            (p.container, p.mime.as_str()),
+            (Container::Mp4, "video/mp4")
+        );
     }
 
     #[cfg(unix)]

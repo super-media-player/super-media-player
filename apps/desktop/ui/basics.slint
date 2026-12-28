@@ -489,6 +489,8 @@ export component LibraryPanel inherits Panel {
     callback back();
     callback rescan();
     callback connect(string, string, string);
+    in property <string> question;
+    callback trust(bool);
     in-out property <string> user;
     in-out property <string> password;
 
@@ -562,7 +564,7 @@ export component LibraryPanel inherits Panel {
         if root.episodes: Button { text: "← Back"; clicked => { root.back(); } }
         query := LineEdit {
             horizontal-stretch: 1;
-            placeholder-text: root.tab == 1 ? "Station name or genre (jazz, rock, news…); empty for the most played" : "Search podcasts";
+            placeholder-text: root.tab == 1 ? "Station name or genre (jazz, rock, news…); empty for the most played" : "Search podcasts, or paste the address of a feed";
             accepted => { root.search(query.text); }
         }
         if root.tab == 1: LineEdit {
@@ -579,6 +581,31 @@ export component LibraryPanel inherits Panel {
         color: Theme.text-dim;
         font-size: 12px * Theme.text-scale;
         wrap: word-wrap;
+    }
+
+    // A server seen for the first time.
+    if root.tab == 3 && root.question != "": Rectangle {
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.accent;
+        background: Theme.accent.with-alpha(0.10);
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            Text { text: "Trust this server?"; color: Theme.text; font-weight: 700; }
+            Text {
+                text: root.question;
+                color: Theme.text-dim;
+                font-size: 12px * Theme.text-scale;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button { text: "Cancel"; clicked => { root.trust(false); } }
+                Button { text: "Trust and connect"; primary: true; clicked => { root.trust(true); } }
+            }
+        }
     }
 
     ScrollView {

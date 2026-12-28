@@ -93,12 +93,7 @@ impl ConnSlot {
             if cur >= MAX_CONNECTIONS {
                 return None;
             }
-            match counter.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return Some(Self(counter.clone())),
                 Err(actual) => cur = actual,
             }
@@ -116,7 +111,6 @@ struct PeerGuard {
     id: u64,
     out: Arc<Mutex<Vec<Peer>>>,
     tx: Sender<Event>,
-    notify: bool,
 }
 
 impl Drop for PeerGuard {
@@ -124,9 +118,7 @@ impl Drop for PeerGuard {
         if let Ok(mut o) = self.out.lock() {
             o.retain(|p| p.id != self.id);
         }
-        if self.notify {
-            let _ = self.tx.send(Event::People(Vec::new()));
-        }
+        let _ = self.tx.send(Event::People(Vec::new()));
     }
 }
 
@@ -490,21 +482,23 @@ impl Party {
         }]));
         let writer_tx = spawn_writer(out.clone(), None, stop.clone());
         let stop2 = stop.clone();
-        std::thread::spawn(move || loop {
-            if stop2.load(Ordering::Acquire) {
-                return;
-            }
-            match read_line_limited(&mut reader, MAX_LINE_BYTES) {
-                LineRead::Timeout => continue,
-                LineRead::Eof | LineRead::Error => {
-                    if !stop2.load(Ordering::Acquire) {
-                        let _ = tx.send(Event::Closed("The host ended the party".into()));
-                    }
+        std::thread::spawn(move || {
+            loop {
+                if stop2.load(Ordering::Acquire) {
                     return;
                 }
-                LineRead::Line(line) => {
-                    if let Some(e) = parse_line(&line) {
-                        let _ = tx.send(e);
+                match read_line_limited(&mut reader, MAX_LINE_BYTES) {
+                    LineRead::Timeout => continue,
+                    LineRead::Eof | LineRead::Error => {
+                        if !stop2.load(Ordering::Acquire) {
+                            let _ = tx.send(Event::Closed("The host ended the party".into()));
+                        }
+                        return;
+                    }
+                    LineRead::Line(line) => {
+                        if let Some(e) = parse_line(&line) {
+                            let _ = tx.send(e);
+                        }
                     }
                 }
             }
@@ -605,28 +599,27 @@ fn guest_conn(
         if o.len() >= MAX_GUESTS {
             false
         } else {
-            o.push(Peer {
-                id,
-                stream: write_clone,
-                name,
-            });
-            true
+            // Greeted before anyone else can write to them: a guest takes
+            // any other first line for a refusal.
+            let greeted = (&s).write_all(b"WELCOME\n").is_ok();
+            if greeted {
+                o.push(Peer {
+                    id,
+                    stream: write_clone,
+                    name,
+                });
+            }
+            greeted
         }
     };
     if !reserved {
         return;
     }
-    let mut guard = PeerGuard {
+    let _guard = PeerGuard {
         id,
         out: out.clone(),
         tx: tx.clone(),
-        notify: false,
     };
-    let mut w = &s;
-    if w.write_all(b"WELCOME\n").is_err() {
-        return;
-    }
-    guard.notify = true;
     let _ = s.set_read_timeout(Some(READ_POLL_TIMEOUT));
     let _ = tx.send(Event::People(Vec::new()));
     while !stop.load(Ordering::Acquire) {

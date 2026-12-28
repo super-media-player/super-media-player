@@ -647,8 +647,8 @@ enum Input {
 /// `fdclose://`, `memory://`, `hex://`, `av://`, `mf://`, `appending://`,
 /// and `archive://`.
 const ALLOWED_URL_SCHEMES: &[&str] = &[
-    "http", "https", "rtsp", "rtmp", "rtmps", "mms", "mmsh", "srt", "smb", "sftp", "dav", "davs",
-    "ftp", "ftps", "dvd", "bd", "cdda",
+    "http", "https", "rtsp", "rtmp", "rtmps", "mms", "mmsh", "srt", "udp", "rtp", "smb", "sftp",
+    "ssh", "dav", "davs", "ftp", "ftps", "afp", "nfs", "dvd", "bd", "cdda",
 ];
 
 /// Parse one line of pasted or typed text, or a command-line argument:
@@ -658,7 +658,10 @@ fn parse_input(s: &str) -> Option<Input> {
     if s.is_empty() || s.starts_with('#') {
         return None;
     }
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://") {
+    // (`get`: byte 7 may be inside a letter, as in "/home/дима".)
+    if s.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
         // file:///path or file://localhost/path
         let rest = &s[7..];
         let path = rest.strip_prefix("localhost").unwrap_or(rest);
@@ -741,6 +744,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .init();
     tls::install();
     let args = parse_args();
+    #[cfg(target_os = "macos")]
+    settings::move_old_folders();
     let settings = Rc::new(RefCell::new(Settings::load()));
     // One player window: hand the files to the running player and leave.
     if settings.borrow().single_instance
@@ -4327,6 +4332,15 @@ mod tests {
             Some(Input::Path("/nonexistent/x y.mkv".into()))
         );
         assert_eq!(parse_input("   "), None);
+        // Letters of several bytes around the seventh one.
+        for path in ["/home/дима/x.mkv", "/фильм.mkv", "/日本語.mkv"] {
+            assert_eq!(parse_input(path), Some(Input::Path(path.into())));
+        }
+        assert!(parse_input("фильм.mkv").is_some());
+        assert_eq!(
+            parse_input("udp://@239.0.0.1:1234"),
+            Some(Input::Url("udp://@239.0.0.1:1234".into()))
+        );
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%e2%82%ac"), "€");
     }

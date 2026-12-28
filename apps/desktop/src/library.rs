@@ -19,7 +19,8 @@ use player_core::Player;
 use serde_json::Value;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::{AppWindow, LibraryRow, network, settings};
+use crate::network::{self, MountError};
+use crate::{AppWindow, LibraryRow, settings};
 pub use online::name_from_url;
 use online::{Station, enc};
 
@@ -38,6 +39,8 @@ pub struct Show {
     pub name: String,
     pub feed: String,
     pub author: String,
+    /// The user typed the feed's address: it may be on their own network.
+    pub own: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,7 +168,8 @@ fn count_click(uuid: String) {
 
 // ---- podcasts ----
 
-const MAX_FEED_BYTES: u64 = 10 * 1024 * 1024;
+/// Daily shows with years of episodes have feeds of tens of megabytes.
+const MAX_FEED_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FEED_REDIRECTS: usize = 5;
 
 fn is_blocked_v4(ip: Ipv4Addr) -> bool {
@@ -175,6 +179,17 @@ fn is_blocked_v4(ip: Ipv4Addr) -> bool {
         || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_multicast()
+        // 100.64.0.0/10: Tailscale.
+        || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+}
+
+/// Addresses that are no server, not even one at home.
+fn is_never_a_server(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_unspecified()
+        || ip.is_multicast()
+        || ip == IpAddr::V4(Ipv4Addr::BROADCAST)
+        || ip == IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))
 }
 
 fn is_blocked_ip(ip: IpAddr) -> bool {
@@ -206,8 +221,15 @@ fn is_numeric_host(host: &str) -> bool {
         })
 }
 
+const NOT_AT_HOME: &str = "Podcast URLs on local or private addresses aren't allowed";
+
 /// Strictly require `http://` or `https://` and reject loopback, private, and link-local hosts.
 fn validate_public_http_url(url: &str) -> Result<ureq::http::Uri, String> {
+    validate_http_url(url, false)
+}
+
+/// The same; with `home`, this computer and the user's network are allowed.
+fn validate_http_url(url: &str, home: bool) -> Result<ureq::http::Uri, String> {
     if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("Invalid podcast URL".into());
     }
@@ -227,17 +249,16 @@ fn validate_public_http_url(url: &str) -> Result<ureq::http::Uri, String> {
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if host.is_empty()
-        || host == "localhost"
+    let local_name = host == "localhost"
         || host.ends_with(".localhost")
         || host == "ip6-localhost"
-        || host == "ip6-loopback"
-    {
-        return Err("Podcast URLs on local or private addresses aren't allowed".into());
+        || host == "ip6-loopback";
+    if host.is_empty() || (local_name && !home) {
+        return Err(NOT_AT_HOME.into());
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_blocked_ip(ip) {
-            return Err("Podcast URLs on local or private addresses aren't allowed".into());
+        if is_never_a_server(ip) || (is_blocked_ip(ip) && !home) {
+            return Err(NOT_AT_HOME.into());
         }
     } else if is_numeric_host(&host) {
         return Err("Podcast URLs with numeric IP forms aren't allowed".into());
@@ -245,7 +266,9 @@ fn validate_public_http_url(url: &str) -> Result<ureq::http::Uri, String> {
     Ok(uri)
 }
 
-fn check_resolved_addrs(uri: &ureq::http::Uri) -> Result<(), String> {
+/// Look the host up and check where it is. Returns whether that is on the
+/// user's network, which only `home` allows.
+fn check_resolved_addrs(uri: &ureq::http::Uri, home: bool) -> Result<bool, String> {
     let host = uri
         .host()
         .unwrap_or_default()
@@ -260,14 +283,17 @@ fn check_resolved_addrs(uri: &ureq::http::Uri) -> Result<(), String> {
         80
     };
     let port = uri.port_u16().unwrap_or(default_port);
+    let mut at_home = false;
     if let Ok(addrs) = (host, port).to_socket_addrs() {
         for addr in addrs {
-            if is_blocked_ip(addr.ip()) {
-                return Err("Podcast URLs on local or private addresses aren't allowed".into());
+            let blocked = is_blocked_ip(addr.ip());
+            if is_never_a_server(addr.ip()) || (blocked && !home) {
+                return Err(NOT_AT_HOME.into());
             }
+            at_home |= blocked;
         }
     }
-    Ok(())
+    Ok(at_home)
 }
 
 fn resolve_redirect(base: &ureq::http::Uri, location: &str) -> Result<String, String> {
@@ -316,6 +342,7 @@ pub fn search_podcasts(text: &str) -> Result<Vec<Show>, String> {
                         name: r["collectionName"].as_str()?.to_owned(),
                         feed,
                         author: r["artistName"].as_str().unwrap_or("").to_owned(),
+                        own: false,
                     })
                 })
                 .collect()
@@ -323,8 +350,57 @@ pub fn search_podcasts(text: &str) -> Result<Vec<Show>, String> {
         .unwrap_or_default())
 }
 
-/// Episodes from a feed, newest first as the feed lists them.
-pub fn episodes(feed: &str) -> Result<Vec<Episode>, String> {
+/// Whether the text in the search box is a feed's address.
+fn is_feed_address(text: &str) -> bool {
+    let scheme = text.trim().split_once("://").map(|x| x.0);
+    scheme.is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+}
+
+/// The show whose feed is at the address the user typed.
+fn show_at(address: &str) -> Result<Show, String> {
+    let feed = address.trim().to_owned();
+    let (xml, _) = fetch_feed(&feed, true)?;
+    let (name, author) = about_feed(&xml)?;
+    Ok(Show {
+        name: name.unwrap_or_else(|| name_from_url(&feed)),
+        author: author.unwrap_or_default(),
+        feed,
+        own: true,
+    })
+}
+
+/// The name of the show in a feed, and who makes it.
+fn about_feed(xml: &str) -> Result<(Option<String>, Option<String>), String> {
+    let no_feed = || "There is no podcast feed at that address".to_owned();
+    let doc = roxmltree::Document::parse(xml).map_err(|_| no_feed())?;
+    let channel = doc
+        .descendants()
+        .find(|n| n.has_tag_name("channel"))
+        .ok_or_else(no_feed)?;
+    let text = |name: &str| {
+        channel
+            .children()
+            .find(|c| c.tag_name().name() == name)
+            .and_then(|c| c.text())
+            .map(clean)
+            .filter(|t| !t.is_empty())
+    };
+    Ok((text("title"), text("author")))
+}
+
+/// Episodes from a show's feed, newest first as the feed lists them.
+pub fn episodes(show: &Show) -> Result<Vec<Episode>, String> {
+    let (xml, home) = fetch_feed(&show.feed, show.own)?;
+    let mut list = parse_feed(&xml, home)?;
+    list.iter_mut()
+        .for_each(|e| show.feed.clone_into(&mut e.show));
+    Ok(list)
+}
+
+/// A feed's text, and whether it is on the user's own network. That is only
+/// allowed for an address they typed (`own`). A feed there may lead to other
+/// places there; one from the internet may not.
+fn fetch_feed(feed: &str, own: bool) -> Result<(String, bool), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .max_redirects(0)
@@ -333,9 +409,13 @@ pub fn episodes(feed: &str) -> Result<Vec<Episode>, String> {
         .into();
     let mut current = feed.trim().to_owned();
     let mut resp = None;
-    for _ in 0..=MAX_FEED_REDIRECTS {
-        let uri = validate_public_http_url(&current)?;
-        check_resolved_addrs(&uri)?;
+    let mut home = false;
+    for hop in 0..=MAX_FEED_REDIRECTS {
+        let allowed = if hop == 0 { own } else { home };
+        let uri = validate_http_url(&current, allowed)?;
+        let at_home = check_resolved_addrs(&uri, allowed)?;
+        // Once out on the internet, there is no way back in.
+        home = at_home && allowed;
         let r = agent
             .get(&current)
             .header("User-Agent", AGENT)
@@ -362,12 +442,11 @@ pub fn episodes(feed: &str) -> Result<Vec<Episode>, String> {
         .limit(MAX_FEED_BYTES)
         .read_to_string()
         .map_err(|e| e.to_string())?;
-    let mut list = parse_feed(&xml)?;
-    list.iter_mut().for_each(|e| feed.clone_into(&mut e.show));
-    Ok(list)
+    Ok((xml, home))
 }
 
-pub fn parse_feed(xml: &str) -> Result<Vec<Episode>, String> {
+/// `home`: the feed is on the user's own network, and so may its episodes be.
+pub fn parse_feed(xml: &str, home: bool) -> Result<Vec<Episode>, String> {
     let doc = roxmltree::Document::parse(xml)
         .map_err(|e| format!("The podcast feed isn't valid ({e})"))?;
     let child_text = |n: roxmltree::Node, name: &str| {
@@ -382,8 +461,9 @@ pub fn parse_feed(xml: &str) -> Result<Vec<Episode>, String> {
             .children()
             .find(|c| c.tag_name().name() == "enclosure")
             .and_then(|e| e.attribute("url"))
-            .map(|u| u.trim().to_owned())
-            .filter(|u| validate_public_http_url(u).is_ok())
+            // Some feeds have file names with spaces in them.
+            .map(|u| u.trim().replace(' ', "%20"))
+            .filter(|u| validate_http_url(u, home).is_ok())
         else {
             continue;
         };
@@ -420,36 +500,45 @@ fn fmt_duration(d: &str) -> String {
 }
 
 fn load_shows() -> Vec<Show> {
-    let text = podcasts_file()
+    podcasts_file()
         .and_then(|f| std::fs::read_to_string(f).ok())
-        .unwrap_or_default();
+        .map(|t| parse_shows(&t))
+        .unwrap_or_default()
+}
+
+/// Name, author, feed, and "own" when the user typed the address.
+fn parse_shows(text: &str) -> Vec<Show> {
     text.lines()
         .filter_map(|l| {
-            let mut it = l.splitn(3, '\t');
+            let mut it = l.split('\t');
             Some(Show {
                 name: it.next()?.to_owned(),
                 author: it.next()?.to_owned(),
                 feed: it.next()?.trim().to_owned(),
+                own: it.next() == Some("own"),
             })
         })
         .filter(|s| !s.feed.is_empty())
         .collect()
 }
 
-fn save_shows(list: &[Show]) {
-    let Some(f) = podcasts_file() else { return };
-    let text: String = list
-        .iter()
+fn shows_text(list: &[Show]) -> String {
+    list.iter()
         .map(|s| {
+            let own = if s.own { "\town" } else { "" };
             format!(
-                "{}\t{}\t{}\n",
+                "{}\t{}\t{}{own}\n",
                 clean(&s.name),
                 clean(&s.author),
                 clean(&s.feed)
             )
         })
-        .collect();
-    if let Err(e) = crate::process::atomic_write(&f, text.as_bytes(), true) {
+        .collect()
+}
+
+fn save_shows(list: &[Show]) {
+    let Some(f) = podcasts_file() else { return };
+    if let Err(e) = crate::process::atomic_write(&f, shows_text(list).as_bytes(), true) {
         log::warn!("could not save podcasts to {}: {e}", f.display());
     }
 }
@@ -506,10 +595,16 @@ enum Net {
     File(PathBuf),
 }
 
+/// A share whose server isn't known: address, user, password, and what the
+/// user is asked about it.
+type Asked = (String, String, String, String);
+
 thread_local! {
     /// The Network tab's folders above the one shown (for Back).
     static NET_STACK: RefCell<Vec<Vec<Net>>> = const { RefCell::new(Vec::new()) };
     static SERVERS: RefCell<Vec<network::Server>> = const { RefCell::new(Vec::new()) };
+    /// Waiting for the user: may we trust this server?
+    static ASKED: RefCell<Option<Asked>> = const { RefCell::new(None) };
     static SHARES: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static LINKS: RefCell<Vec<Link>> = const { RefCell::new(Vec::new()) };
     static SHOWS: RefCell<Vec<Show>> = const { RefCell::new(Vec::new()) };
@@ -668,6 +763,7 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<setting
     let weak = ui.as_weak();
     ui.on_library_show(move || {
         let Some(ui) = weak.upgrade() else { return };
+        drop_question(&ui);
         next_gen();
         ui.set_library_busy(false);
         ui.set_library_status(SharedString::new());
@@ -717,6 +813,8 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<setting
                 search_stations(&text, &country).map(Rows::Stations)
             } else if text.trim().is_empty() {
                 Ok(Rows::Shows(Vec::new()))
+            } else if is_feed_address(&text) {
+                show_at(&text).map(|s| Rows::Shows(vec![s]))
             } else {
                 search_podcasts(&text).map(Rows::Shows)
             };
@@ -782,7 +880,7 @@ pub fn install(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<setting
                 ui.set_library_status(format!("Loading {}…", show.name).into());
                 let weak = ui.as_weak();
                 std::thread::spawn(move || {
-                    let r = episodes(&show.feed);
+                    let r = episodes(&show);
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         if !is_current_gen(req) {
                             return;
@@ -1122,7 +1220,7 @@ fn net_activate(ui: &AppWindow, entry: Net) {
             } else {
                 ui.get_library_user().trim().to_owned()
             };
-            connect(ui, uri, user, password);
+            connect(ui, uri, user, password, None);
         }
     }
 }
@@ -1175,7 +1273,15 @@ fn net_secondary(ui: &AppWindow, entry: Net) {
 }
 
 /// Mount a share on a worker thread, remember it, and open its folder.
-fn connect(ui: &AppWindow, uri: String, mut user: String, mut password: String) {
+/// `trusted`: see `network::mount`.
+fn connect(
+    ui: &AppWindow,
+    uri: String,
+    mut user: String,
+    mut password: String,
+    trusted: Option<String>,
+) {
+    drop_question(ui);
     let raw_uri = uri.trim().to_owned();
     if !network::is_share(&raw_uri) {
         ui.set_library_status("Type an address like smb://nas/music, sftp://me@server/videos or davs://cloud.example/dav".into());
@@ -1197,15 +1303,15 @@ fn connect(ui: &AppWindow, uri: String, mut user: String, mut password: String) 
     ui.set_library_status(format!("Connecting to {uri}…").into());
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let r = network::mount(&uri, &user, &password)
-            .and_then(|dir| dir_entries(&dir).map(|e| (dir, e)));
+        let r = network::mount(&uri, &user, &password, trusted.as_deref())
+            .and_then(|dir| Ok((dir_entries(&dir)?, dir)));
         let _ = weak.upgrade_in_event_loop(move |ui| {
             if !is_current_gen(req) {
                 return;
             }
             ui.set_library_busy(false);
             match r {
-                Ok((dir, list)) => {
+                Ok((list, dir)) => {
                     SHARES.with_borrow_mut(|s| {
                         if !s.iter().any(|x| x.0 == uri) {
                             s.push((uri.clone(), user.clone()));
@@ -1219,10 +1325,21 @@ fn connect(ui: &AppWindow, uri: String, mut user: String, mut password: String) 
                     ROWS.with_borrow_mut(|r| *r = Some(Rows::Net(net_home())));
                     enter(&ui, list, format!("{} · {n} items", dir.display()));
                 }
-                Err(e) => ui.set_library_status(e.into()),
+                Err(MountError::Failed(e)) => ui.set_library_status(e.into()),
+                Err(MountError::Untrusted(question)) => {
+                    ui.set_library_status(SharedString::new());
+                    ui.set_library_question(question.as_str().into());
+                    ASKED.with_borrow_mut(|a| *a = Some((uri, user, password, question)));
+                }
             }
         });
     });
+}
+
+/// The question about an unknown server is answered or no longer matters.
+fn drop_question(ui: &AppWindow) -> Option<Asked> {
+    ui.set_library_question(SharedString::new());
+    ASKED.with_borrow_mut(Option::take)
 }
 
 fn install_network(ui: &AppWindow) {
@@ -1265,12 +1382,24 @@ fn install_network(ui: &AppWindow) {
                 uri.to_string(),
                 user.trim().to_owned(),
                 password.to_string(),
+                None,
             );
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_library_trust(move |yes| {
+        let Some(ui) = weak.upgrade() else { return };
+        match drop_question(&ui) {
+            Some((uri, user, password, question)) if yes => {
+                connect(&ui, uri, user, password, Some(question));
+            }
+            _ => ui.set_library_status("Not connected.".into()),
         }
     });
     let weak = ui.as_weak();
     ui.on_library_back(move || {
         let Some(ui) = weak.upgrade() else { return };
+        drop_question(&ui);
         next_gen();
         ui.set_library_busy(false);
         match ROWS.with_borrow(|r| r.clone()) {
@@ -1293,6 +1422,27 @@ fn install_network(ui: &AppWindow) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn episodes_with_odd_links_are_listed() {
+        let xml = r#"<rss><channel>
+            <item><title>1</title><enclosure url="https://example.com/audio/Episode 12.mp3"/></item>
+            <item><title>2</title><enclosure url="https://example.com/audio/Épisode.mp3"/></item>
+            <item><title>3</title><enclosure url="file:///etc/passwd"/></item>
+            </channel></rss>"#;
+        let urls: Vec<String> = parse_feed(xml, false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.url)
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://example.com/audio/Episode%2012.mp3",
+                "https://example.com/audio/Épisode.mp3"
+            ]
+        );
+    }
+
     /// Against the real services: cargo test -- --ignored live_services
     #[test]
     #[ignore]
@@ -1311,7 +1461,7 @@ mod tests {
         println!("jazz: {} stations", jazz.len());
         let shows = search_podcasts("history").unwrap();
         println!("{} podcasts; first: {}", shows.len(), shows[0].name);
-        let eps = episodes(&shows[0].feed).unwrap();
+        let eps = episodes(&shows[0]).unwrap();
         println!(
             "{} episodes; first: {} | {}",
             eps.len(),
@@ -1343,13 +1493,70 @@ mod tests {
         assert_eq!(l[0].name, "Kiss FM");
     }
 
+    /// A podcast server at home (here: this computer) works by its typed
+    /// address, and only then.
+    #[test]
+    fn own_podcast_server() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut s in server.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let page = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let answer = if page.starts_with("GET /moved ") {
+                    "HTTP/1.1 302 Found\r\nLocation: /feed\r\nContent-Length: 0\r\n\r\n".to_owned()
+                } else {
+                    let body = if page.starts_with("GET /page ") {
+                        "<html><body>Hello</body></html>".to_owned()
+                    } else {
+                        format!(
+                            "<rss><channel><title>My show</title><author>Me</author><item><title>1</title>\
+                             <enclosure url=\"http://{at}/1.mp3\"/></item></channel></rss>"
+                        )
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = s.write_all(answer.as_bytes());
+            }
+        });
+        let mut show = show_at(&format!(" http://{at}/moved ")).unwrap();
+        assert_eq!(
+            (show.name.as_str(), show.author.as_str()),
+            ("My show", "Me")
+        );
+        let list = episodes(&show).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].url, format!("http://{at}/1.mp3"));
+        assert_eq!(list[0].show, show.feed);
+        assert!(show_at(&format!("http://{at}/page")).is_err());
+        // Kept when it is saved.
+        assert_eq!(parse_shows(&shows_text(&[show.clone()])), [show.clone()]);
+        // From a search it is refused, and a public feed can't lead there.
+        show.own = false;
+        assert!(episodes(&show).is_err());
+        let xml = format!("<rss><item><enclosure url=\"http://{at}/1.mp3\"/></item></rss>");
+        assert!(parse_feed(&xml, false).unwrap().is_empty());
+        assert!(validate_http_url("http://169.254.169.254/x", true).is_err());
+        assert!(is_feed_address("HTTP://nas/feed") && !is_feed_address("history"));
+        // Lists saved before 0.97.
+        let old = parse_shows("Name\tAuthor\thttps://x.example/rss\n\t\t\n");
+        assert_eq!(old.len(), 1);
+        assert!(!old[0].own && old[0].author == "Author");
+        assert_eq!(old[0].feed, "https://x.example/rss");
+    }
+
     #[test]
     fn feeds() {
         let feed = r#"<?xml version="1.0"?><rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel>
             <item><title>Ep 2</title><pubDate>Tue, 18 Nov 2026 10:00:00 GMT</pubDate><itunes:duration>3725</itunes:duration>
             <enclosure url="https://x/2.mp3" type="audio/mpeg"/></item>
             <item><title>No audio</title></item></channel></rss>"#;
-        let e = parse_feed(feed).unwrap();
+        let e = parse_feed(feed, false).unwrap();
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].detail, "18 Nov 2026 · 1:02:05");
 
@@ -1365,6 +1572,7 @@ mod tests {
             "http://192.168.1.1/feed.xml",
             "http://[fc00::1]/feed.xml",
             "http://0.0.0.0/feed.xml",
+            "http://100.100.1.2/feed.xml",
             "edl://%5%/etc/passwd",
         ] {
             assert!(validate_public_http_url(bad).is_err(), "{bad}");

@@ -41,9 +41,9 @@ const SETTLE: f64 = 10.0;
 const POLL: Duration = Duration::from_millis(200);
 /// Seconds between the frames looked at while playing.
 const EVERY: f64 = 0.5;
-/// Stop the live watcher once its log reaches this size, so long streams
-/// don't grow the file unboundedly.
-const MAX_LOG_BYTES: u64 = 128 * 1024;
+/// The live watcher starts a new log once it reaches this size (hours), so
+/// it doesn't grow without end.
+const MAX_LOG_BYTES: u64 = 16 << 20;
 
 /// Where the picture is in a frame, in pixels as stored in the file: left
 /// and top edge, and the first pixel past the right and bottom edge.
@@ -634,10 +634,13 @@ impl State {
                     quiet += EVERY;
                 }
                 self.source = Source::Watching(quiet);
-                // Pictures everywhere, well-settled, or log capped: nothing more to learn.
-                if joined.fills(frame) || quiet >= SETTLE * 6.0 || self.written >= MAX_LOG_BYTES {
+                if joined.fills(frame) {
+                    // Pictures everywhere: nothing more to learn.
                     self.stop_filter(p);
                     self.source = Source::Done;
+                } else if self.written >= MAX_LOG_BYTES {
+                    // The next look puts it on again, with an empty log.
+                    self.stop_filter(p);
                 }
             }
             Source::Done => {}

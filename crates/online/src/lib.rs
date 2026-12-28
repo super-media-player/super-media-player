@@ -152,8 +152,8 @@ pub fn played_url(uuid: &str) -> String {
     format!("{}/json/url/{}", RADIO_SERVERS[0], enc(uuid))
 }
 
-const SAFE_SCHEMES: [&str; 8] = [
-    "http", "https", "rtsp", "rtmp", "rtmps", "mms", "mmsh", "srt",
+const SAFE_SCHEMES: [&str; 10] = [
+    "http", "https", "rtsp", "rtmp", "rtmps", "mms", "mmsh", "srt", "udp", "rtp",
 ];
 
 /// Whether `s` is a network URL with an allowed streaming scheme and no

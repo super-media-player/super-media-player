@@ -578,12 +578,7 @@ pub const VISUALIZERS: &[&str] = &[
 pub const QUALITIES: &[&str] = &["best", "2160", "1080", "720", "480", "audio"];
 
 fn is_valid_skin_id(v: &str) -> bool {
-    v.is_empty()
-        || (!v.starts_with('.')
-            && !v.ends_with('.')
-            && !v.contains("..")
-            && v.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ')))
+    v.is_empty() || crate::skins::is_safe_id(v)
 }
 
 fn one_line(s: &str) -> String {
@@ -602,7 +597,7 @@ fn win_env_dir(var: &str) -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 fn xdg(var: &str, fallback: &str) -> Option<PathBuf> {
     std::env::var_os(var)
         .filter(|v| !v.is_empty())
@@ -610,6 +605,59 @@ fn xdg(var: &str, fallback: &str) -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
         .or_else(|| home().map(|h| h.join(fallback)))
         .map(|p| p.join("super-media-player"))
+}
+
+/// Up to 0.95 the Mac app kept its files where Linux has them. Move them to
+/// the Mac's own folders, before anything is read.
+#[cfg(target_os = "macos")]
+pub fn move_old_folders() {
+    for (old, new) in [
+        (xdg("XDG_CONFIG_HOME", ".config"), config_dir()),
+        (xdg("XDG_DATA_HOME", ".local/share"), data_dir()),
+        (xdg("XDG_CACHE_HOME", ".cache"), cache_dir()),
+    ] {
+        if let (Some(old), Some(new)) = (old, new) {
+            move_into(&old, &new);
+        }
+    }
+    // Shared with other players: a copy.
+    let old = xdg("XDG_CONFIG_HOME", ".config").map(|d| d.with_file_name("aacs/KEYDB.cfg"));
+    if let (Some(old), Some(new)) = (old, aacs_keydb())
+        && old.is_file()
+        && !new.exists()
+    {
+        let copied = new
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::copy(&old, &new));
+        if let Err(e) = copied {
+            log::warn!("{}: {e}", old.display());
+        }
+    }
+}
+
+/// Move what is in folder `old` to `new`. What is already there stays.
+#[cfg(any(target_os = "macos", test))]
+fn move_into(old: &std::path::Path, new: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(old) else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(new) {
+        log::warn!("{}: {e}", new.display());
+        return;
+    }
+    for e in entries.flatten() {
+        let (from, to) = (e.path(), new.join(e.file_name()));
+        if from.is_dir() && to.is_dir() {
+            move_into(&from, &to);
+        } else if !to.exists()
+            && let Err(e) = std::fs::rename(&from, &to)
+        {
+            log::warn!("{}: {e}", from.display());
+        }
+    }
+    // Only when nothing is left in it.
+    let _ = std::fs::remove_dir(old);
 }
 
 pub fn config_dir() -> Option<PathBuf> {
@@ -706,6 +754,40 @@ fn config_file() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skins_of_any_name_are_remembered() {
+        for id in ["тема", "my.theme", "Blue (dark)", ""] {
+            assert!(is_valid_skin_id(id), "{id}");
+        }
+        for id in ["../x", "a/b", ".hidden", "a\\b"] {
+            assert!(!is_valid_skin_id(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn old_folders_move_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("smp-move-{}", std::process::id()));
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        std::fs::create_dir_all(old.join("skins")).unwrap();
+        std::fs::create_dir_all(new.join("skins")).unwrap();
+        for (f, text) in [
+            ("old/settings.conf", "old"),
+            ("old/links", "old"),
+            ("old/skins/a.skin", "old"),
+            ("new/links", "new"),
+        ] {
+            std::fs::write(dir.join(f), text).unwrap();
+        }
+        move_into(&old, &new);
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        assert_eq!(read("new/settings.conf"), "old");
+        assert_eq!(read("new/skins/a.skin"), "old");
+        assert_eq!(read("new/links"), "new");
+        // Not thrown away.
+        assert_eq!(read("old/links"), "old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn round_trip_and_bad_values() {

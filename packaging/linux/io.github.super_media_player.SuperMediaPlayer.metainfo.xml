@@ -57,6 +57,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.97.0" date="2026-12-28">
+      <description>
+        <p>Fixes casting, playlists, podcasts, black bar cropping, SFTP servers, skins and files with non-English names, and the Windows installer.</p>
+      </description>
+    </release>
     <release version="0.96.0" date="2026-12-27">
       <description>
         <p>Security hardening, cross-platform fixes, and visual installer updates.</p>

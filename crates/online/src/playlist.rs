@@ -94,7 +94,7 @@ fn resolve(item: &str, base: &Path) -> Option<String> {
         return (!path.is_empty() && !path.contains('\0')).then_some(path);
     }
     if item.contains("://") {
-        return crate::link(item);
+        return link(item);
     }
     // Convert backslashes on Windows or when the path looks Windows-style
     // (drive letter, UNC, or relative path with no forward slashes), without
@@ -120,6 +120,24 @@ fn resolve(item: &str, base: &Path) -> Option<String> {
         let rel = item.strip_prefix("./").unwrap_or(&item);
         Some(base.join(rel).to_string_lossy().into_owned())
     }
+}
+
+/// Shares and discs, which a playlist may hold besides web addresses.
+const PLACES: [&str; 12] = [
+    "smb", "sftp", "ssh", "dav", "davs", "ftp", "ftps", "afp", "nfs", "dvd", "bd", "cdda",
+];
+
+/// An address in a playlist. Not every kind: the player has some of its own
+/// ("edl://", "lavfi://") that a file from elsewhere must not use.
+fn link(item: &str) -> Option<String> {
+    if item.chars().any(char::is_control) {
+        return None;
+    }
+    let (scheme, rest) = item.split_once("://")?;
+    if PLACES.iter().any(|p| scheme.eq_ignore_ascii_case(p)) {
+        return Some(format!("{}://{rest}", scheme.to_ascii_lowercase()));
+    }
+    crate::link(&item.replace(' ', "%20"))
 }
 
 fn has_drive(path: &str) -> bool {
@@ -191,7 +209,7 @@ fn parse_pls(text: &str, base: &Path) -> Vec<Entry> {
 
 fn parse_xspf(text: &str, base: &Path) -> Vec<Entry> {
     let Ok(doc) = roxmltree::Document::parse(text) else {
-        return Vec::new();
+        return parse_broken_xspf(text, base);
     };
     let mut out = Vec::new();
     for track_list in doc
@@ -236,6 +254,38 @@ fn parse_xspf(text: &str, base: &Path) -> Vec<Entry> {
         }
     }
     out
+}
+
+/// One with a mistake in it, such as a bare "&": each track by itself.
+fn parse_broken_xspf(text: &str, base: &Path) -> Vec<Entry> {
+    let inside = |text: &str, tag: &str| {
+        let from = text.find(&format!("<{tag}>"))? + tag.len() + 2;
+        let length = text[from..].find(&format!("</{tag}>"))?;
+        Some(xml_unescape(text[from..from + length].trim()))
+    };
+    text.split("<track>")
+        .skip(1)
+        .filter_map(|track| {
+            let location = inside(track, "location")?;
+            let file = if location.contains("://") {
+                resolve(&location, base)
+            } else {
+                resolve(&percent_decode(&location), base)
+            }?;
+            Some(Entry {
+                file,
+                title: inside(track, "title").and_then(|t| title(&t)),
+            })
+        })
+        .collect()
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn xml_escape(s: &str) -> String {
@@ -429,6 +479,37 @@ mod tests {
     }
 
     #[test]
+    fn keeps_every_kind_of_address() {
+        let files =
+            |text: &str| -> Vec<String> { read(text).into_iter().map(|e| e.file).collect() };
+        assert_eq!(
+            files(
+                "#EXTM3U\n#EXTINF:-1,TV\nudp://@239.0.0.1:1234\nrtp://239.0.0.2:5004\n\
+                 smb://nas/My Music/a.mp3\nhttp://x.example/a b.mp3\nedl://x\nlavfi://y\n"
+            ),
+            [
+                "udp://@239.0.0.1:1234",
+                "rtp://239.0.0.2:5004",
+                "smb://nas/My Music/a.mp3",
+                "http://x.example/a%20b.mp3",
+            ]
+        );
+    }
+
+    #[test]
+    fn xspf_with_a_mistake_is_still_read() {
+        let list = read(
+            "<playlist><trackList><track><location>http://x.example/a?b=1&c=2</location>\
+             <title>Simon & Garfunkel</title></track>\
+             <track><location>edl://x</location></track>\
+             <track><location>http://x.example/2.mp3</location></track></trackList></playlist>",
+        );
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].file, "http://x.example/a?b=1&c=2");
+        assert_eq!(list[0].title.as_deref(), Some("Simon & Garfunkel"));
+    }
+
+    #[test]
     fn xspf_xml_features_and_escaping() {
         let xspf = r#"<?xml version="1.0" encoding="UTF-8"?>
         <xspf:playlist version="1" xmlns:xspf="http://xspf.org/ns/0/">
@@ -473,7 +554,8 @@ mod tests {
             #EXTINF:-1,Good\nhttps://radio.example/live\n";
         assert_eq!(read(m3u), [entry("https://radio.example/live", "Good")]);
 
-        let pls = "[playlist]\nFile1=edl://abc\nTitle1=Bad\nFile2=https://radio.example/ok\nTitle2=OK\n";
+        let pls =
+            "[playlist]\nFile1=edl://abc\nTitle1=Bad\nFile2=https://radio.example/ok\nTitle2=OK\n";
         assert_eq!(read(pls), [entry("https://radio.example/ok", "OK")]);
 
         let xspf = "<?xml version=\"1.0\"?><playlist><trackList>\
@@ -510,12 +592,18 @@ mod tests {
         assert_eq!(uri("C:/Music/a b.mp3"), "file:///C:/Music/a%20b.mp3");
         assert_eq!(uri("C:\\Music\\a b.mp3"), "file:///C:/Music/a%20b.mp3");
         // UNC paths format as file://server/share/...
-        assert_eq!(uri("//server/share/a b.mp3"), "file://server/share/a%20b.mp3");
+        assert_eq!(
+            uri("//server/share/a b.mp3"),
+            "file://server/share/a%20b.mp3"
+        );
         // Unix absolute paths format as file:///...
         assert_eq!(uri("/m/a b.mp3"), "file:///m/a%20b.mp3");
 
         // XSPF round-trip with relative and Windows drive paths.
-        let win_and_rel = [entry("C:/Music/a b.mp3", "Win"), entry("sub/a b.mp3", "Rel")];
+        let win_and_rel = [
+            entry("C:/Music/a b.mp3", "Win"),
+            entry("sub/a b.mp3", "Rel"),
+        ];
         let xspf = write_xspf(&win_and_rel);
         assert!(xspf.contains("<location>file:///C:/Music/a%20b.mp3</location>"));
         assert!(xspf.contains("<location>sub/a%20b.mp3</location>"));
@@ -530,7 +618,10 @@ mod tests {
         // write_m3u drops entries containing \r or \n in file path to prevent injection.
         let entries = [
             entry("/m/ok.mp3", "OK"),
-            entry("/m/bad.mp3\n#EXTINF:-1,Injected\nhttps://evil/x", "Injected"),
+            entry(
+                "/m/bad.mp3\n#EXTINF:-1,Injected\nhttps://evil/x",
+                "Injected",
+            ),
             entry("/m/cr.mp3\rhttps://evil/y", "CR"),
         ];
         let m3u = write_m3u(&entries);

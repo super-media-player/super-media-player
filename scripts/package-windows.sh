@@ -88,7 +88,9 @@ sed 's/$/\r/' README.md > "$stage/README.txt"
 echo "==> installer"
 setup="dist/super-media-player-$version-windows-x64-setup.exe"
 nsis_version=$(sed 's/[^0-9.].*//' <<<"$version")
-makensis -V2 -DVERSION="$nsis_version" -DSTAGE="$stage" -DOUT="$root/$setup" packaging/windows/installer.nsi
+# The full path: makensis moves into the script's folder, so the pictures next
+# to it are not found through a relative one.
+makensis -V2 -DVERSION="$nsis_version" -DSTAGE="$stage" -DOUT="$root/$setup" "$root/packaging/windows/installer.nsi"
 echo "==> $setup ($(du -h "$setup" | cut -f1))"
 
 portable="dist/super-media-player-$version-windows-x64.zip"
