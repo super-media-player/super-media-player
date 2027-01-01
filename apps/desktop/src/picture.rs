@@ -49,7 +49,7 @@ const VERTEX: &str = "
 out vec2 v_uv;
 void main() {
     vec2 c = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
-    v_uv = c;
+    v_uv = vec2(c.x, 1.0 - c.y);
     gl_Position = vec4(c * 2.0 - 1.0, 0.0, 1.0);
 }
 ";
@@ -262,8 +262,11 @@ impl Picture {
 
             let (w, h) = rect.map_or((2, 2), |r| (r.2, r.3));
             self.resize(w, h);
-            // Flipped as for the window: the copy below keeps the rows as they are.
-            if let Err(e) = ctx.render(self.fbo as i32, w, h, true) {
+            // Top row first; the copy below turns it over. Asked to draw it
+            // flipped, mpv writes the height into its shaders and compiles new
+            // ones for every size, which stops the picture while the window is
+            // being resized.
+            if let Err(e) = ctx.render(self.fbo as i32, w, h, false) {
                 log::warn!("{e}");
             }
             // mpv leaves its own state behind: set what drawing needs again.

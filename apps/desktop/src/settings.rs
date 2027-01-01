@@ -32,7 +32,7 @@ pub struct Settings {
     /// Streaming quality: "best", "2160", "1080", "720", "480", "audio".
     pub stream_quality: String,
     pub hardware_decoding: bool,
-    /// Linux: "auto" (X11 when available, for drag and drop), "x11", "wayland". Applies at startup.
+    /// Linux: "auto" (what the desktop runs), "x11", "wayland". Applies at startup.
     pub window_system: String,
     pub volume: f64,
     /// Keep yt-dlp and the Blu-ray key database up to date in the background.

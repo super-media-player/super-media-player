@@ -26,7 +26,7 @@ player-core.workspace = true
 casting.workspace = true
 libloading.workspace = true
 slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06"] }
-jni = "0.22.4"
+jni = "0.22.5"
 android_logger = { version = "0.15.1", default-features = false }
 
 [build-dependencies]

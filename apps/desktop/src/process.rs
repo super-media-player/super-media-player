@@ -382,8 +382,8 @@ pub fn full_path(path: &Path) -> PathBuf {
 }
 
 /// Files copied in the file manager (Ctrl+C in Explorer). Windows keeps
-/// them as a file list, not as text; other systems give text, which the
-/// open-location dialog reads.
+/// them as a file list, not as text; macOS gives text, which the
+/// open-location dialog reads. Linux: `copied_files` in main.rs.
 #[cfg(windows)]
 pub fn clipboard_files() -> Vec<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
@@ -423,7 +423,7 @@ pub fn clipboard_files() -> Vec<PathBuf> {
     out
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn clipboard_files() -> Vec<PathBuf> {
     Vec::new()
 }

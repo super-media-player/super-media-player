@@ -58,6 +58,10 @@ mod tools;
 mod transcribe;
 mod video;
 mod visual;
+#[cfg(target_os = "linux")]
+mod wayland_drop;
+#[cfg(target_os = "linux")]
+mod x11_copied;
 
 use casting::tls;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -715,7 +719,7 @@ fn setup_bluray_decryption(s: &Settings) {
 }
 
 /// On Linux, use X11 (XWayland on a Wayland desktop) when the user chose it:
-/// winit only supports dropping files onto a window there.
+/// a window can stay on top of others only there.
 fn select_backend(s: &Settings) {
     #[cfg(target_os = "linux")]
     if s.window_system == "x11" && std::env::var_os("DISPLAY").is_some() {
@@ -930,6 +934,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let show_settings = args.show_settings;
         move || {
             let Some(ui) = weak.upgrade() else { return };
+            #[cfg(target_os = "linux")]
+            WAYLAND_DROPS.replace(listen_for_wayland_drops(&ui));
             if show_about {
                 ui.invoke_show_about();
             }
@@ -970,7 +976,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // "Rip & play" copies a crashed or killed player left behind.
     std::thread::spawn(|| ripper::clean_leftovers(Duration::from_secs(120)));
 
-    ui.run()?;
+    let ran = ui.run();
+    // Its connection to the desktop ends with the window.
+    #[cfg(target_os = "linux")]
+    drop(WAYLAND_DROPS.take());
+    ran?;
     instance::stop_listening();
 
     cast::shutdown(&ui, player.get().map(|p| &**p));
@@ -1576,7 +1586,13 @@ fn connect_callbacks(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<S
 
     on!(on_toggle_pause, |ui, p| {
         if ui.get_idle() {
-            open_files_dialog(&ui);
+            // The playlist has ended: play it again from the start. Ask for
+            // files only when there is none.
+            if p.get_double("playlist-count").unwrap_or(0.0) >= 1.0 {
+                report(&ui, p.play_index(0).and_then(|()| p.set_pause(false)));
+            } else {
+                open_files_dialog(&ui);
+            }
         } else if !cast::toggle_pause(&ui) {
             report(&ui, p.toggle_pause())
         }
@@ -1809,19 +1825,19 @@ fn connect_callbacks(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<S
                 },
             );
         });
-        // Ctrl+V: files copied in Explorer (Windows). Without any, the
+        // Ctrl+V: files copied in the file manager. Without any, the
         // open-location dialog pastes the clipboard's text instead.
         let weak = ui.as_weak();
         ui.on_paste_files(move || {
             let Some(ui) = weak.upgrade() else {
                 return false;
             };
-            let files = process::clipboard_files();
+            let files = copied_files(&ui);
             if files.is_empty() {
                 return false;
             }
             let add = ui.get_playlist_open();
-            open_inputs(&ui, files.into_iter().map(Input::Path).collect(), add);
+            open_inputs(&ui, files, add);
             true
         });
         let weak = ui.as_weak();
@@ -2139,6 +2155,9 @@ fn start_meter(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Setting
                 ui.global::<Clock>().set_ms(clock_ms as f32);
             }
             last_tick = now;
+            if resize::moving() {
+                return;
+            }
             // The settings decide the filter chain (meter.rs rebuilds it for
             // the next song when the equalizer or bit-perfect mode changes).
             let (crossfade, has_video) = {
@@ -2593,7 +2612,7 @@ fn attach_drop_handler(window: &slint::Window, weak: slint::Weak<AppWindow>, alw
         if !always_add {
             frame::window_event(&ui, event);
             if let WindowEvent::Resized(_) = event {
-                with_player(resize::resized);
+                with_player(|p| resize::resized(p, ui.get_has_video()));
             }
         }
         match event {
@@ -2636,6 +2655,71 @@ fn attach_drop_handler(window: &slint::Window, weak: slint::Weak<AppWindow>, alw
         }
         EventResult::Propagate
     });
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static WAYLAND_DROPS: RefCell<Option<wayland_drop::Listener>> = const { RefCell::new(None) };
+}
+
+/// Files copied in the file manager. Links and text are left to the
+/// open-location dialog.
+#[cfg(target_os = "linux")]
+fn copied_files(ui: &AppWindow) -> Vec<Input> {
+    let lines = if basics::on_wayland(ui) {
+        WAYLAND_DROPS.with_borrow(|l| l.as_ref().map(|l| l.copied()).unwrap_or_default())
+    } else {
+        x11_copied::uri_list()
+            .map(|list| wayland_drop::lines(&list))
+            .unwrap_or_default()
+    };
+    let inputs = lines.iter().filter_map(|l| parse_input(l));
+    inputs.filter(|i| matches!(i, Input::Path(_))).collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn copied_files(_: &AppWindow) -> Vec<Input> {
+    let files = process::clipboard_files();
+    files.into_iter().map(Input::Path).collect()
+}
+
+/// The same on Wayland, where winit doesn't report files dropped on a window.
+/// `None` on X11.
+#[cfg(target_os = "linux")]
+fn listen_for_wayland_drops(ui: &AppWindow) -> Option<wayland_drop::Listener> {
+    use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+    use wayland_drop::DropEvent;
+    let handle = ui.window().window_handle();
+    let RawDisplayHandle::Wayland(display) = handle.display_handle().ok()?.as_raw() else {
+        return None;
+    };
+    // The detached playlist window always adds to the playlist.
+    let is_main = |ui: &AppWindow, surface: usize| {
+        let handle = ui.window().window_handle();
+        matches!(handle.window_handle().map(|h| h.as_raw()),
+            Ok(RawWindowHandle::Wayland(w)) if w.surface.as_ptr() as usize == surface)
+    };
+    let weak = ui.as_weak();
+    // SAFETY: main() drops the listener before the window and the event loop
+    // that own the connection.
+    let listener = unsafe {
+        wayland_drop::listen(display.display.as_ptr(), move |event| {
+            let _ = weak.upgrade_in_event_loop(move |ui| match event {
+                DropEvent::Over { surface } => ui.set_drop_hover(is_main(&ui, surface)),
+                DropEvent::Gone => ui.set_drop_hover(false),
+                DropEvent::Dropped { surface, lines } => {
+                    let inputs: Vec<Input> = lines.iter().filter_map(|l| parse_input(l)).collect();
+                    if !inputs.is_empty() {
+                        let add = !is_main(&ui, surface) || ui.get_playlist_open();
+                        open_inputs(&ui, inputs, add);
+                    }
+                }
+            });
+        })
+    };
+    listener
+        .inspect_err(|e| log::warn!("no drag and drop: {e}"))
+        .ok()
 }
 
 thread_local! {

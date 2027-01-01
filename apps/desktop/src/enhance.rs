@@ -229,8 +229,7 @@ pub fn set_smooth(player: &Player, on: bool, refresh: Option<f64>) {
             log::debug!("{k}: {e}");
         }
     };
-    // Not put back as it was once a window resize ends (resize.rs).
-    crate::resize::forget("interpolation");
+    crate::resize::smooth_switched(on);
     if on {
         if let Some(hz) = refresh.filter(|h| *h > 20.0) {
             set("display-fps-override", &format!("{hz:.3}"));

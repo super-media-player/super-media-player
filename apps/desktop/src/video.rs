@@ -212,6 +212,8 @@ pub struct VideoRenderer {
     /// Video margins (left, top, right, bottom) and `osd-margin-x`,
     /// `osd-margin-y` last sent to mpv.
     sent: Cell<Option<([f64; 4], [i32; 2])>>,
+    /// Sends the `osd-margin`s once the window rests.
+    osd_timer: slint::Timer,
     /// The MilkDrop visualizer, while it is on (milkdrop.rs).
     milkdrop: Option<crate::milkdrop::Renderer>,
     /// projectM failed to start in this context: don't retry every frame.
@@ -245,6 +247,7 @@ impl VideoRenderer {
             on_ready: Some(Box::new(on_ready)),
             picture: None,
             sent: Cell::new(None),
+            osd_timer: slint::Timer::default(),
             milkdrop: None,
             milkdrop_failed: false,
             corners: None,
@@ -393,32 +396,52 @@ impl VideoRenderer {
     /// Send mpv where to draw: video margins in fractions of its drawing
     /// area (all zero when it draws only the video area), and how far text
     /// that scripts show stays from the top left. Only changes are sent, from
-    /// a timer, because calling into mpv from inside the render callback can
-    /// deadlock with it.
+    /// a timer and without waiting: mpv may be waiting for this thread to
+    /// draw. The text's place alone waits until the window rests, so that
+    /// mpv isn't kept busy with it at every size on the way.
     fn send_layout(&self, ui: &AppWindow, m: [f64; 4], osd: [i32; 2]) {
         let Some(player) = self.player.get().cloned() else {
             return;
         };
-        if self.sent.replace(Some((m, osd))) == Some((m, osd)) {
+        let before = self.sent.replace(Some((m, osd)));
+        if before == Some((m, osd)) {
             return;
         }
         log::debug!(
             "video layout: window {:?}, margins {m:?}, osd {osd:?}",
             ui.window().size()
         );
-        slint::Timer::single_shot(Duration::ZERO, move || {
-            for (name, v) in ["osd-margin-x", "osd-margin-y"].iter().zip(osd) {
-                let _ = player.set_string(name, &v.to_string());
+        let set = |player: &Player, name: &str, v: &str| {
+            if let Err(e) = player.command_async(&["set", name, v]) {
+                log::debug!("{e}");
             }
-            for (name, v) in ["left", "top", "right", "bottom"].iter().zip(m) {
-                if let Err(e) = player.set_double(&format!("video-margin-ratio-{name}"), v) {
-                    log::debug!("{e}");
+        };
+        if before.is_none_or(|(b, _)| b != m) {
+            let player = player.clone();
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                for (name, v) in ["left", "top", "right", "bottom"].iter().zip(m) {
+                    set(
+                        &player,
+                        &format!("video-margin-ratio-{name}"),
+                        &v.to_string(),
+                    );
                 }
-            }
-            // Subtitles may use black bars, but not room kept for the
-            // controls below the picture: they would be under them.
-            let _ = player.set_string("sub-use-margins", if m[3] > 0.0 { "no" } else { "yes" });
-        });
+                // Subtitles may use black bars, but not room kept for the
+                // controls below the picture: they would be under them.
+                let below = m[3] > 0.0;
+                set(&player, "sub-use-margins", if below { "no" } else { "yes" });
+            });
+        }
+        let rest = if before.is_none() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(200)
+        };
+        self.osd_timer
+            .start(slint::TimerMode::SingleShot, rest, move || {
+                set(&player, "osd-margin-x", &osd[0].to_string());
+                set(&player, "osd-margin-y", &osd[1].to_string());
+            });
     }
 
     /// Create mpv's render context on the window's GL context. Runs inside a

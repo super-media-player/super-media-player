@@ -533,6 +533,14 @@ pub struct WinitWindowAdapter {
     /// Indicate whether we've ever received a resize event from winit after showing the window.
     pending_resize_event_after_show: Cell<bool>,
 
+    /// Super Media Player: the newest size the window got in this turn of the X11 event loop,
+    /// not handled yet. See `dispatch_winit_window_event`.
+    pending_x11_resize: Cell<Option<winit::dpi::PhysicalSize<u32>>>,
+    /// Super Media Player: the last `Occluded` on X11.
+    x11_occluded: Cell<Option<bool>>,
+    /// Super Media Player: when the window was last drawn on X11, and how long that took.
+    last_x11_draw: Cell<Option<(std::time::Instant, std::time::Duration)>>,
+
     has_presentable_frame: Cell<bool>,
 
     #[cfg(target_arch = "wasm32")]
@@ -613,6 +621,9 @@ impl WinitWindowAdapter {
             physical_size_before_scale_factor: Cell::new(None),
             has_explicit_size: Default::default(),
             pending_resize_event_after_show: Default::default(),
+            pending_x11_resize: Default::default(),
+            x11_occluded: Default::default(),
+            last_x11_draw: Default::default(),
             has_presentable_frame: Default::default(),
             renderer,
             #[cfg(target_arch = "wasm32")]
@@ -1461,7 +1472,78 @@ impl WinitWindowAdapter {
     /// Handles a winit window event for this window: applies the window event filter, feeds
     /// accesskit, updates the cursor and dispatches the corresponding Slint event.
     /// The event loop is needed to create the custom cursor.
+    ///
+    /// Super Media Player: on X11 winit reports one size per step of the mouse, and draws only
+    /// once no event is left. Each size costs several round trips to the X server, so with a
+    /// fast mouse the window wasn't drawn until the resize was over. Only the newest size is
+    /// kept, and handled before the next event that may depend on it or at the end of the turn.
+    /// When drawing is overdue while sizes keep coming, the window is drawn without waiting for
+    /// the last event.
     pub(crate) fn dispatch_winit_window_event(
+        &self,
+        event_loop: &ActiveEventLoop,
+        winit_window: &winit::window::Window,
+        event: &WinitWindowEvent,
+    ) -> Result<(), PlatformError> {
+        if cfg!(target_os = "linux") && !self.shared_backend_data.is_wayland {
+            match event {
+                WinitWindowEvent::Resized(size) => {
+                    self.pending_x11_resize.set(Some(*size));
+                    if self.x11_draw_overdue() {
+                        self.flush_pending_x11_resize(event_loop)?;
+                        self.handle_winit_window_event(
+                            event_loop,
+                            winit_window,
+                            &WinitWindowEvent::RedrawRequested,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                // Window managers cause one with each size. Handling the size looks at the
+                // window's state as well.
+                WinitWindowEvent::Occluded(occluded) => {
+                    let same = self.x11_occluded.replace(Some(*occluded)) == Some(*occluded);
+                    if same && self.pending_x11_resize.get().is_some() {
+                        return Ok(());
+                    }
+                }
+                WinitWindowEvent::Moved(..)
+                | WinitWindowEvent::CursorEntered { .. }
+                | WinitWindowEvent::CursorLeft { .. }
+                | WinitWindowEvent::CursorMoved { .. }
+                | WinitWindowEvent::AxisMotion { .. } => {}
+                _ => self.flush_pending_x11_resize(event_loop)?,
+            }
+        }
+        self.handle_winit_window_event(event_loop, winit_window, event)
+    }
+
+    /// Super Media Player: the last drawing was so long ago that the picture would seem to
+    /// stop. Slow drawing may take half of the time at most, so that the events get done.
+    fn x11_draw_overdue(&self) -> bool {
+        self.last_x11_draw.get().is_some_and(|(drawn, took)| {
+            drawn.elapsed() > (took * 2).max(std::time::Duration::from_millis(33))
+        })
+    }
+
+    /// Super Media Player: handle the size kept by `dispatch_winit_window_event`, if any.
+    pub(crate) fn flush_pending_x11_resize(
+        &self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(), PlatformError> {
+        if let Some(size) = self.pending_x11_resize.take()
+            && let Some(winit_window) = self.winit_window()
+        {
+            self.handle_winit_window_event(
+                event_loop,
+                &winit_window,
+                &WinitWindowEvent::Resized(size),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn handle_winit_window_event(
         &self,
         event_loop: &ActiveEventLoop,
         winit_window: &winit::window::Window,
@@ -1499,7 +1581,12 @@ impl WinitWindowAdapter {
         }
 
         match event {
-            WinitWindowEvent::RedrawRequested => self.draw()?,
+            WinitWindowEvent::RedrawRequested => {
+                let start = std::time::Instant::now();
+                self.draw()?;
+                // Super Media Player: see `dispatch_winit_window_event`.
+                self.last_x11_draw.set(Some((std::time::Instant::now(), start.elapsed())));
+            }
             WinitWindowEvent::Resized(size) => {
                 // winit has a bug where it defers a Resize event if it is raised at the same time
                 // as an event handler, which might happen if something's size is responsively

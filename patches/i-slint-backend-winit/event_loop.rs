@@ -237,6 +237,20 @@ impl winit::application::ApplicationHandler<SlintEvent> for EventLoopState {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Super Media Player: see `dispatch_winit_window_event`.
+        let windows: Vec<_> = self
+            .shared_backend_data
+            .active_windows
+            .borrow()
+            .values()
+            .filter_map(|w| w.upgrade())
+            .collect();
+        for w in windows {
+            if let Err(err) = w.flush_pending_x11_resize(event_loop) {
+                self.loop_error = Some(err);
+                event_loop.exit();
+            }
+        }
         self.shared_backend_data.flush_pending_mouse_move();
         // For the windows hidden outside of a window event, from a timer for example.
         self.shared_backend_data.warn_about_windows_kept_alive();
