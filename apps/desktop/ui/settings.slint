@@ -913,10 +913,10 @@ export component SettingsPanel inherits Rectangle {
                         }
                         Row {
                             label: "Window system (Linux)";
-                            hint: "Drag and drop of files needs X11 (XWayland on a Wayland desktop), which can look soft with fractional scaling. Ctrl+V pastes files and links on all. Applies after a restart.";
+                            hint: "Automatic suits nearly everyone. X11 lets the player stay on top of other windows on a Wayland desktop, but can look soft with fractional scaling. Applies after a restart.";
                             ComboBox {
                                 width: 190px;
-                                model: ["Automatic", "X11 (drag and drop)", "Wayland"];
+                                model: ["Automatic", "X11", "Wayland"];
                                 current-index <=> root.window-system;
                                 selected => { root.changed(); }
                             }

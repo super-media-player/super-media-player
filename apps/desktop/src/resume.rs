@@ -124,7 +124,9 @@ fn parse(text: &str) -> Vec<(f64, String)> {
         .filter_map(|l| {
             let (t, p) = l.split_once('\t')?;
             Some((
-                t.parse::<f64>().ok().filter(|t| t.is_finite() && *t >= 0.0)?,
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|t| t.is_finite() && *t >= 0.0)?,
                 p.to_owned(),
             ))
         })
@@ -178,6 +180,9 @@ pub fn start(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Settings>
         Duration::from_secs(1),
         move || {
             let Some(ui) = weak.upgrade() else { return };
+            if crate::resize::moving() {
+                return;
+            }
             let mut pos_store = positions.borrow_mut();
             let path = player.get_string("path").unwrap_or_default();
             if ui.get_media_playing() != path.as_str() {

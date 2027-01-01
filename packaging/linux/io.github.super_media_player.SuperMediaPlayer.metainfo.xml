@@ -57,6 +57,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.98.1" date="2027-01-01">
+      <description>
+        <p>Files can be dropped on the window on Wayland too, and Ctrl+V plays files copied in any file manager. The picture keeps moving while the window is resized. The play button starts the playlist again when it has ended.</p>
+      </description>
+    </release>
     <release version="0.97.0" date="2026-12-28">
       <description>
         <p>Fixes casting, playlists, podcasts, black bar cropping, SFTP servers, skins and files with non-English names, and the Windows installer.</p>

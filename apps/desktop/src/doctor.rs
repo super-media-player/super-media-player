@@ -105,8 +105,6 @@ pub struct Facts {
     /// Key database: path, size in bytes, age in days.
     pub keydb: Option<(PathBuf, u64, u64)>,
     pub settings: Settings,
-    /// Running on a Wayland desktop.
-    pub wayland: bool,
     /// Running as administrator (Windows).
     pub elevated: bool,
     pub drives: Vec<DriveReport>,
@@ -263,9 +261,6 @@ pub fn gather(settings: &Settings, engine: String) -> Facts {
             Some((p, m.len(), age))
         }),
         settings: settings.clone(),
-        wayland: cfg!(target_os = "linux")
-            && std::env::var_os("WAYLAND_DISPLAY").is_some()
-            && !(settings.window_system == "x11" && std::env::var_os("DISPLAY").is_some()),
         elevated: crate::process::elevated(),
         drives: Vec::new(),
         libredrive: Vec::new(),
@@ -846,17 +841,6 @@ pub fn findings(f: &Facts) -> Vec<Finding> {
     }
 
     // ---- desktop ----
-    if f.wayland {
-        out.push(
-            Finding::new(
-                Info,
-                "Drag and drop is off on Wayland",
-                "Paste files or links with Ctrl+V instead, or switch Settings → Window system to X11 \
-                 (can look soft with fractional scaling).",
-            )
-            .action(Action::OpenSettings),
-        );
-    }
     if f.elevated {
         out.push(Finding::new(
             Warning,
@@ -965,7 +949,6 @@ mod tests {
             makemkv_flatpak: false,
             keydb: Some(("/home/u/.config/aacs/KEYDB.cfg".into(), 30 << 20, 5)),
             settings: Settings::default(),
-            wayland: false,
             elevated: false,
             drives: vec![drive(DriveState::Empty)],
             libredrive: Vec::new(),

@@ -30,7 +30,7 @@ sha2 = "0.11.3"
 # MusicBrainz disc IDs of audio CDs.
 sha1 = "0.11.0"
 # Only reads zips (the key database), so no compressor.
-zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 lofty = "0.26.0"
 # FLAC files of ripped CDs, from the exact samples (pure Rust).
 flacenc = { version = "0.5.1", default-features = false }
@@ -45,6 +45,10 @@ unicode-normalization = "0.1"
 # MPRIS (media keys, desktop media controls) over D-Bus; pure Rust.
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+# Files dropped on the window on Wayland (the version winit uses).
+wayland-client = { version = "0.31", features = ["system"] }
+# Files copied in the file manager, on X11 (also winit's).
+x11rb = "0.13"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

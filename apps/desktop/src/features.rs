@@ -1398,9 +1398,14 @@ fn install_enhance(ui: &AppWindow, player: &Rc<Player>, settings: Rc<RefCell<Set
     });
 }
 
-/// Run `f` every `interval` for the life of the program.
-pub fn every(_ui: &AppWindow, interval: Duration, f: impl FnMut() + 'static) {
+/// Run `f` every `interval` for the life of the program. It skips its turn
+/// while a video's window is being resized (resize.rs).
+pub fn every(_ui: &AppWindow, interval: Duration, mut f: impl FnMut() + 'static) {
     let timer = slint::Timer::default();
-    timer.start(slint::TimerMode::Repeated, interval, f);
+    timer.start(slint::TimerMode::Repeated, interval, move || {
+        if !crate::resize::moving() {
+            f();
+        }
+    });
     std::mem::forget(timer);
 }
